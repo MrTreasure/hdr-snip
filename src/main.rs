@@ -5,6 +5,7 @@ mod app_icon;
 mod capture;
 mod clipboard;
 mod dialog;
+mod dib;
 mod edit_bar;
 mod hotkey;
 mod overlay;

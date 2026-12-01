@@ -6,13 +6,12 @@ use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, EndPaint, FrameRect, GdiFlush, GetTextExtentPoint32W,
-    InvalidateRect, MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, UpdateWindow,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_MODERN,
-    FF_SWISS, FIXED_PITCH, FW_MEDIUM, FW_SEMIBOLD, HBITMAP, HDC, HFONT, MONITOR_DEFAULTTONEAREST,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject,
+    DrawTextW, EndPaint, FrameRect, GdiFlush, GetTextExtentPoint32W, InvalidateRect,
+    MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, UpdateWindow, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_SINGLELINE,
+    DT_VCENTER, FF_MODERN, FF_SWISS, FIXED_PITCH, FW_MEDIUM, FW_SEMIBOLD, HDC, HFONT,
+    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -34,8 +33,9 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, EN_CHANGE};
 
 use crate::annotation::{Editor, Tool};
 use crate::capture::CapturedScreen;
-use crate::clipboard::{prompt_save_png_dialog, Crop};
+use crate::clipboard::{prompt_save_png_dialog, ClipboardBitmap, Crop};
 use crate::dialog::show_error;
+use crate::dib::Dib;
 use crate::edit_bar::{Action, EditBar};
 use crate::text_input::{TextInput, WM_TEXT_FINISH, WM_TEXT_LAYOUT};
 use crate::ui_draw::{Canvas, Rgba};
@@ -111,10 +111,7 @@ struct ButtonLayout {
 struct OverlayState {
     screen: CapturedScreen,
     scale: f32,
-    bmp_bright: HBITMAP,
-    bmp_dim: HBITMAP,
-    bmp_back: HBITMAP,
-    back_bits: *mut u8,
+    bmp_back: Dib,
     font_ui_bold: HFONT,
     font_ui_med: HFONT,
     font_mono: HFONT,
@@ -449,17 +446,15 @@ impl OverlayState {
         if !self.editor.can_undo() {
             return Ok(crop);
         }
-        let (bitmap, bits) = create_topdown_dib(crop.width, crop.height, Some(&crop.bgra));
+        let mut bitmap = Dib::new(crop.width, crop.height)
+            .map_err(|_| "无法分配标注图像，请缩小选区后重试。".to_string())?;
+        bitmap.pixels_mut().copy_from_slice(&crop.bgra);
         unsafe {
-            if bitmap.is_invalid() || bits.is_null() {
-                return Err("无法分配标注图像，请缩小选区后重试。".into());
-            }
             let dc = CreateCompatibleDC(HDC::default());
             if dc.is_invalid() {
-                let _ = DeleteObject(bitmap);
                 return Err("无法建立标注绘制缓冲区。".into());
             }
-            let old = SelectObject(dc, bitmap);
+            let old = SelectObject(dc, bitmap.handle());
             self.editor.draw(
                 dc,
                 &self.screen,
@@ -471,48 +466,68 @@ impl OverlayState {
                 false,
             );
             let _ = GdiFlush();
-            std::ptr::copy_nonoverlapping(bits, crop.bgra.as_mut_ptr(), crop.bgra.len());
             SelectObject(dc, old);
             let _ = DeleteDC(dc);
-            let _ = DeleteObject(bitmap);
         }
+        crop.bgra.copy_from_slice(bitmap.pixels());
         for pixel in crop.bgra.chunks_exact_mut(4) {
             pixel[3] = 255;
         }
         Ok(crop)
     }
 
-    fn render_frame(&self, mem_dc: HDC, src_dc: HDC) {
+    fn clipboard_bitmap(&self) -> Result<ClipboardBitmap, String> {
+        let rect = self.normalized_sel();
+        if !self.editor.can_undo() {
+            return ClipboardBitmap::from_bgra(self.screen.bgra.pixels(), self.screen.width, rect);
+        }
+
+        // Reuse the preview bitmap and repaint only the selected region without the UI.
+        unsafe {
+            let _ = GdiFlush();
+            let original = self.screen.bgra.pixels();
+            let preview =
+                std::slice::from_raw_parts_mut(self.bmp_back.as_mut_ptr(), original.len());
+            let stride = self.screen.width as usize * 4;
+            let left = rect.left as usize * 4;
+            let right = rect.right as usize * 4;
+            for y in rect.top as usize..rect.bottom as usize {
+                let row = y * stride;
+                preview[row + left..row + right]
+                    .copy_from_slice(&original[row + left..row + right]);
+            }
+            let dc = CreateCompatibleDC(HDC::default());
+            if dc.is_invalid() {
+                return Err("无法建立标注绘制缓冲区。".into());
+            }
+            let old = SelectObject(dc, self.bmp_back.handle());
+            self.editor
+                .draw(dc, &self.screen, rect, POINT::default(), false);
+            let _ = GdiFlush();
+            SelectObject(dc, old);
+            let _ = DeleteDC(dc);
+        }
+        ClipboardBitmap::from_bgra(self.bmp_back.pixels(), self.screen.width, rect)
+    }
+
+    fn render_frame(&self, mem_dc: HDC) {
         let w = self.screen.width as i32;
         let h = self.screen.height as i32;
         let s = self.scale;
+        let bright = if self.sel_valid() {
+            Some(self.normalized_sel())
+        } else if self.drag_mode == DragMode::None {
+            self.window_hint
+        } else {
+            None
+        };
 
         unsafe {
-            let old_src = SelectObject(src_dc, self.bmp_dim);
-            let _ = BitBlt(mem_dc, 0, 0, w, h, src_dc, 0, 0, SRCCOPY);
-
-            let bright = if self.sel_valid() {
-                Some(self.normalized_sel())
-            } else if self.drag_mode == DragMode::None {
-                self.window_hint
-            } else {
-                None
-            };
-            if let Some(r) = bright {
-                SelectObject(src_dc, self.bmp_bright);
-                let _ = BitBlt(
-                    mem_dc,
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    src_dc,
-                    r.left,
-                    r.top,
-                    SRCCOPY,
-                );
-            }
-            SelectObject(src_dc, old_src);
+            let _ = GdiFlush();
+            let original = self.screen.bgra.pixels();
+            let preview =
+                std::slice::from_raw_parts_mut(self.bmp_back.as_mut_ptr(), original.len());
+            compose_background(original, preview, w as usize * 4, bright);
             if self.sel_valid() {
                 self.editor.draw(
                     mem_dc,
@@ -526,7 +541,10 @@ impl OverlayState {
         }
 
         let slice = unsafe {
-            std::slice::from_raw_parts_mut(self.back_bits, (w as usize) * (h as usize) * 4)
+            std::slice::from_raw_parts_mut(
+                self.bmp_back.as_mut_ptr(),
+                (w as usize) * (h as usize) * 4,
+            )
         };
         let mut canvas = Canvas::new(slice, w, h);
 
@@ -1116,11 +1134,6 @@ fn compute_hint_layout(st: &OverlayState, dc: HDC, screen_w: i32) -> HintLayout 
 impl Drop for OverlayState {
     fn drop(&mut self) {
         unsafe {
-            for bmp in [self.bmp_bright, self.bmp_dim, self.bmp_back] {
-                if !bmp.is_invalid() {
-                    let _ = DeleteObject(bmp);
-                }
-            }
             for f in [
                 self.font_ui_bold,
                 self.font_ui_med,
@@ -1138,39 +1151,34 @@ impl Drop for OverlayState {
     }
 }
 
-fn create_topdown_dib(width: u32, height: u32, bgra: Option<&[u8]>) -> (HBITMAP, *mut u8) {
-    unsafe {
-        let mut bmi = BITMAPINFO::default();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width as i32,
-            biHeight: -(height as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        };
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let hbmp = CreateDIBSection(HDC::default(), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-            .unwrap_or_default();
-        if !hbmp.is_invalid() && !bits.is_null() {
-            if let Some(src) = bgra {
-                std::ptr::copy_nonoverlapping(src.as_ptr(), bits as *mut u8, src.len());
-            }
-        }
-        (hbmp, bits as *mut u8)
+fn compose_background(source: &[u8], target: &mut [u8], stride: usize, bright: Option<RECT>) {
+    let Some(rect) = bright else {
+        dim_pixels(source, target);
+        return;
+    };
+    let top = rect.top as usize * stride;
+    let bottom = rect.bottom as usize * stride;
+    let left = rect.left as usize * 4;
+    let right = rect.right as usize * 4;
+    dim_pixels(&source[..top], &mut target[..top]);
+    dim_pixels(&source[bottom..], &mut target[bottom..]);
+    for (original, preview) in source[top..bottom]
+        .chunks_exact(stride)
+        .zip(target[top..bottom].chunks_exact_mut(stride))
+    {
+        dim_pixels(&original[..left], &mut preview[..left]);
+        preview[left..right].copy_from_slice(&original[left..right]);
+        dim_pixels(&original[right..], &mut preview[right..]);
     }
 }
 
-fn make_dimmed_bgra(bgra: &[u8]) -> Vec<u8> {
-    let mut dim = vec![0u8; bgra.len()];
-    for (src, dst) in bgra.chunks_exact(4).zip(dim.chunks_exact_mut(4)) {
+fn dim_pixels(bgra: &[u8], destination: &mut [u8]) {
+    for (src, dst) in bgra.chunks_exact(4).zip(destination.chunks_exact_mut(4)) {
         dst[0] = ((src[0] as u16 * 112) >> 8) as u8;
         dst[1] = ((src[1] as u16 * 112) >> 8) as u8;
         dst[2] = ((src[2] as u16 * 112) >> 8) as u8;
         dst[3] = 255;
     }
-    dim
 }
 
 pub(crate) fn create_ui_font(
@@ -1250,15 +1258,9 @@ fn query_monitor_scale(mon_rect: RECT) -> f32 {
     }
 }
 
-fn build_overlay_state(
-    screen: CapturedScreen,
-    on_close: Option<Box<dyn FnOnce()>>,
-) -> OverlayState {
+fn build_overlay_state(screen: CapturedScreen) -> windows::core::Result<OverlayState> {
     let scale = query_monitor_scale(screen.monitor_rect);
-    let (bmp_bright, _) = create_topdown_dib(screen.width, screen.height, Some(&screen.bgra));
-    let dim_bgra = make_dimmed_bgra(&screen.bgra);
-    let (bmp_dim, _) = create_topdown_dib(screen.width, screen.height, Some(&dim_bgra));
-    let (bmp_back, back_bits) = create_topdown_dib(screen.width, screen.height, None);
+    let bmp_back = Dib::new(screen.width, screen.height)?;
 
     let font_ui_bold = create_ui_font(
         "Microsoft YaHei UI",
@@ -1285,13 +1287,10 @@ fn build_overlay_state(
         true,
     );
 
-    OverlayState {
+    Ok(OverlayState {
         screen,
         scale,
-        bmp_bright,
-        bmp_dim,
         bmp_back,
-        back_bits,
         font_ui_bold,
         font_ui_med,
         font_mono,
@@ -1310,14 +1309,14 @@ fn build_overlay_state(
         edit_bar: EditBar::default(),
         window_targets: Vec::new(),
         window_hint: None,
-        on_close_cb: on_close,
-    }
+        on_close_cb: None,
+    })
 }
 
 pub fn render_ui_preview_png(screen: CapturedScreen, out_path: &Path) -> Result<(), String> {
     let w = screen.width;
     let h = screen.height;
-    let mut st = build_overlay_state(screen, None);
+    let mut st = build_overlay_state(screen).map_err(|error| error.to_string())?;
     st.has_selection = true;
     st.sel = RECT {
         left: (w as i32) / 5,
@@ -1329,17 +1328,13 @@ pub fn render_ui_preview_png(screen: CapturedScreen, out_path: &Path) -> Result<
 
     unsafe {
         let mem_dc = CreateCompatibleDC(HDC::default());
-        let old_mem = SelectObject(mem_dc, st.bmp_back);
-        let src_dc = CreateCompatibleDC(HDC::default());
-        st.render_frame(mem_dc, src_dc);
-        let _ = DeleteDC(src_dc);
+        let old_mem = SelectObject(mem_dc, st.bmp_back.handle());
+        st.render_frame(mem_dc);
         SelectObject(mem_dc, old_mem);
         let _ = DeleteDC(mem_dc);
     }
 
-    let bgra = unsafe {
-        std::slice::from_raw_parts(st.back_bits as *const u8, (w as usize) * (h as usize) * 4)
-    };
+    let bgra = st.bmp_back.pixels();
     let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
     for px in bgra.chunks_exact(4) {
         rgb.push(px[2]);
@@ -1388,7 +1383,15 @@ pub fn show_overlay(screen: CapturedScreen, on_close: impl FnOnce() + 'static) {
     ensure_overlay_class(hinst);
 
     let mon = screen.monitor_rect;
-    let mut state = Box::new(build_overlay_state(screen, Some(Box::new(on_close))));
+    let mut state = match build_overlay_state(screen) {
+        Ok(state) => Box::new(state),
+        Err(error) => {
+            on_close();
+            show_error(HWND::default(), &format!("无法打开截图编辑器：{error}"));
+            return;
+        }
+    };
+    state.on_close_cb = Some(Box::new(on_close));
     state.window_targets = crate::window_targets::snapshot(mon);
     let mut cursor = POINT::default();
     unsafe {
@@ -1448,7 +1451,7 @@ fn start_text(hwnd: HWND, point: POINT) {
         (
             st.normalized_sel(),
             st.editor.text_style(st.scale),
-            st.bmp_back,
+            st.bmp_back.handle(),
         )
     }) else {
         return;
@@ -1486,7 +1489,7 @@ fn reflow_text(hwnd: HWND, child: LPARAM) {
     if bounds == input.bounds {
         return;
     }
-    input.prepare_bounds(bounds, st.bmp_back);
+    input.prepare_bounds(bounds, st.bmp_back.handle());
     let child = input.hwnd;
     TextInput::apply_bounds(child, bounds);
     unsafe {
@@ -1521,7 +1524,25 @@ fn finish_text(hwnd: HWND, commit: bool) {
 
 fn execute_action(hwnd: HWND, action: ToolbarBtn) {
     match action {
-        ToolbarBtn::Copy | ToolbarBtn::Save => {
+        ToolbarBtn::Copy => {
+            let Some(bitmap) = get_state(hwnd)
+                .filter(|st| st.sel_valid())
+                .map(|st| st.clipboard_bitmap())
+            else {
+                return;
+            };
+            if let Err(reason) = bitmap.and_then(|bitmap| bitmap.publish(hwnd)) {
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                show_error(hwnd, &reason);
+                return;
+            }
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+        ToolbarBtn::Save => {
             let Some(crop) = get_state(hwnd)
                 .filter(|st| st.sel_valid())
                 .map(|st| st.export_crop())
@@ -1535,25 +1556,15 @@ fn execute_action(hwnd: HWND, action: ToolbarBtn) {
                     return;
                 }
             };
-            if action == ToolbarBtn::Save {
-                if let Some(path) = prompt_save_png_dialog(hwnd) {
-                    match crop.save(&path) {
-                        Ok(()) => {
-                            if let Err(reason) = crop.copy(hwnd) {
-                                show_error(hwnd, &format!("文件已保存。{reason}"));
-                            }
-                        }
-                        Err(reason) => {
-                            show_error(hwnd, &format!("保存截图失败：{reason}"));
-                            return;
-                        }
-                    }
-                } else {
-                    return;
-                }
-            } else if let Err(reason) = crop.copy(hwnd) {
-                show_error(hwnd, &reason);
+            let Some(path) = prompt_save_png_dialog(hwnd) else {
                 return;
+            };
+            if let Err(reason) = crop.save(&path) {
+                show_error(hwnd, &format!("保存截图失败：{reason}"));
+                return;
+            }
+            if let Err(reason) = crop.copy(hwnd) {
+                show_error(hwnd, &format!("文件已保存。{reason}"));
             }
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -1591,10 +1602,8 @@ fn paint_overlay(hwnd: HWND, st: &OverlayState) {
         let h = st.screen.height as i32;
 
         let mem_dc = CreateCompatibleDC(hdc);
-        let old_mem = SelectObject(mem_dc, st.bmp_back);
-        let src_dc = CreateCompatibleDC(hdc);
-
-        st.render_frame(mem_dc, src_dc);
+        let old_mem = SelectObject(mem_dc, st.bmp_back.handle());
+        st.render_frame(mem_dc);
 
         let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
         if let Some(input) = &st.text_input {
@@ -1609,7 +1618,6 @@ fn paint_overlay(hwnd: HWND, st: &OverlayState) {
             let _ = DeleteObject(brush);
         }
 
-        let _ = DeleteDC(src_dc);
         SelectObject(mem_dc, old_mem);
         let _ = DeleteDC(mem_dc);
         let _ = EndPaint(hwnd, &ps);
@@ -1634,28 +1642,26 @@ mod tests {
     fn fixture() -> OverlayState {
         let width = 720;
         let height = 480;
-        let mut bgra = Vec::new();
-        for y in 0..height {
-            for x in 0..width {
-                bgra.extend([(x % 192) as u8, (y % 128) as u8, 55, 255]);
-            }
+        let mut bgra = Dib::new(width, height).unwrap();
+        for (i, pixel) in bgra.pixels_mut().chunks_exact_mut(4).enumerate() {
+            let x = i % width as usize;
+            let y = i / width as usize;
+            pixel.copy_from_slice(&[(x % 192) as u8, (y % 128) as u8, 55, 255]);
         }
-        let mut state = build_overlay_state(
-            CapturedScreen {
-                width,
-                height,
-                bgra,
-                monitor_rect: RECT {
-                    left: 0,
-                    top: 0,
-                    right: width as i32,
-                    bottom: height as i32,
-                },
-                hdr_info: DisplayHdrInfo::default(),
-                capture_ms: 0.0,
+        let mut state = build_overlay_state(CapturedScreen {
+            width,
+            height,
+            bgra,
+            monitor_rect: RECT {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
             },
-            None,
-        );
+            hdr_info: DisplayHdrInfo::default(),
+            capture_ms: 0.0,
+        })
+        .unwrap();
         state.has_selection = true;
         state.sel = RECT {
             left: 40,
@@ -1665,6 +1671,33 @@ mod tests {
         };
         state.compute_toolbar();
         state
+    }
+
+    #[test]
+    fn renders_only_the_selection_at_full_brightness() {
+        let source = [160u8; 4 * 3 * 3];
+        let mut result = [0; 4 * 3 * 3];
+        compose_background(
+            &source,
+            &mut result,
+            12,
+            Some(RECT {
+                left: 1,
+                top: 1,
+                right: 2,
+                bottom: 2,
+            }),
+        );
+        for (i, pixel) in result.chunks_exact(4).enumerate() {
+            assert_eq!(
+                pixel,
+                if i == 4 {
+                    &[160, 160, 160, 160]
+                } else {
+                    &[70, 70, 70, 255]
+                }
+            );
+        }
     }
 
     #[test]
@@ -1709,7 +1742,7 @@ mod tests {
         let anchor = POINT { x: 60, y: 85 };
         let style = st.editor.text_style(1.0);
         let selection = st.sel;
-        let source = st.bmp_bright;
+        let source = st.screen.bgra.handle();
         let instance: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap().into() };
         ensure_overlay_class(instance);
         unsafe {
@@ -1734,8 +1767,8 @@ mod tests {
             let child = entry.hwnd;
             get_state(owner).unwrap().text_input = Some(entry);
             let dc = CreateCompatibleDC(HDC::default());
-            let (bitmap, _) = create_topdown_dib(width as u32, height as u32, None);
-            let previous = SelectObject(dc, bitmap);
+            let bitmap = Dib::new(width as u32, height as u32).unwrap();
+            let previous = SelectObject(dc, bitmap.handle());
             SendMessageW(
                 child,
                 WM_PRINT,
@@ -1753,7 +1786,6 @@ mod tests {
                 );
             }
             SelectObject(dc, previous);
-            let _ = DeleteObject(bitmap);
             let _ = DeleteDC(dc);
             DestroyWindow(owner).unwrap();
         }

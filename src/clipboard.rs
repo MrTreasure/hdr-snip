@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::ptr::copy_nonoverlapping;
 
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, RECT, SYSTEMTIME};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, RECT, SYSTEMTIME};
 use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -65,65 +65,134 @@ impl Crop {
     }
 
     pub fn copy(&self, owner: HWND) -> Result<(), String> {
-        let mut png = Vec::new();
-        write_png(&mut png, self.width, self.height, &self.rgba())?;
+        ClipboardBitmap::from_bgra(
+            &self.bgra,
+            self.width,
+            RECT {
+                left: 0,
+                top: 0,
+                right: self.width as i32,
+                bottom: self.height as i32,
+            },
+        )?
+        .publish(owner)
+    }
+}
+
+pub struct ClipboardBitmap(HGLOBAL);
+
+impl ClipboardBitmap {
+    /// Pack the selected rows into the one bitmap that Windows will own.
+    pub fn from_bgra(pixels: &[u8], frame_width: u32, rect: RECT) -> Result<Self, String> {
+        let stride = frame_width as usize * 4;
+        if stride == 0
+            || pixels.len() % stride != 0
+            || rect.left < 0
+            || rect.top < 0
+            || rect.left >= rect.right
+            || rect.top >= rect.bottom
+            || rect.right as u32 > frame_width
+            || rect.bottom as usize > pixels.len() / stride
+        {
+            return Err("截图选区无效。".into());
+        }
+        let row_bytes = (rect.right - rect.left) as usize * 4;
+        let image_len = row_bytes * (rect.bottom - rect.top) as usize;
         let header = BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: self.width as i32,
-            biHeight: self.height as i32,
+            biWidth: rect.right - rect.left,
+            biHeight: rect.bottom - rect.top,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
-            biSizeImage: self.bgra.len() as u32,
+            biSizeImage: image_len as u32,
             ..Default::default()
         };
-        let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
+        let header_size = std::mem::size_of_val(&header);
+        unsafe {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, header_size + image_len)
+                .map_err(|_| "无法为剪贴板分配截图内存。".to_string())?;
+            let bitmap = Self(memory);
+            let ptr = GlobalLock(memory).cast::<u8>();
+            if ptr.is_null() {
+                return Err("无法访问剪贴板截图内存。".into());
+            }
+            std::ptr::write_unaligned(ptr.cast::<BITMAPINFOHEADER>(), header);
+            let left = rect.left as usize * 4;
+            for (row, y) in (rect.top as usize..rect.bottom as usize).rev().enumerate() {
+                let source = y * stride + left;
+                let target = std::slice::from_raw_parts_mut(
+                    ptr.add(header_size + row * row_bytes),
+                    row_bytes,
+                );
+                copy_nonoverlapping(pixels.as_ptr().add(source), target.as_mut_ptr(), row_bytes);
+                // GDI can clear alpha when drawing marks, but the screenshot is opaque.
+                for pixel in target.chunks_exact_mut(4) {
+                    pixel[3] = 255;
+                }
+            }
+            let _ = GlobalUnlock(memory);
+            Ok(bitmap)
+        }
+    }
+
+    pub fn publish(mut self, owner: HWND) -> Result<(), String> {
         unsafe {
             OpenClipboard(owner).map_err(|_| "无法打开剪贴板，请重试。".to_string())?;
-            let result = (|| {
-                EmptyClipboard().map_err(|_| "无法清空剪贴板，请重试。".to_string())?;
-                let dib = set_clipboard_data(CF_DIB, header_size + self.bgra.len(), |ptr| {
-                    copy_nonoverlapping(&header as *const _ as *const u8, ptr, header_size);
-                    let row_bytes = self.width as usize * 4;
-                    for (y, row) in self.bgra.chunks_exact(row_bytes).rev().enumerate() {
-                        copy_nonoverlapping(
-                            row.as_ptr(),
-                            ptr.add(header_size + y * row_bytes),
-                            row_bytes,
-                        );
-                    }
+            let result = EmptyClipboard()
+                .map_err(|_| "无法清空剪贴板，请重试。".to_string())
+                .and_then(|_| {
+                    SetClipboardData(CF_DIB, HANDLE(self.0 .0))
+                        .map_err(|_| "未能将截图写入剪贴板。".to_string())
                 });
-                let format = RegisterClipboardFormatW(windows::core::w!("PNG"));
-                let png_ok = format != 0
-                    && set_clipboard_data(format, png.len(), |ptr| {
-                        copy_nonoverlapping(png.as_ptr(), ptr, png.len());
-                    });
-                if dib || png_ok {
-                    Ok(())
-                } else {
-                    Err("未能将截图写入剪贴板。".into())
-                }
-            })();
+            if result.is_ok() {
+                self.0 = HGLOBAL::default();
+            }
             let _ = CloseClipboard();
-            result
+            result.map(|_| ())
         }
     }
 }
 
-unsafe fn set_clipboard_data(format: u32, len: usize, copy: impl FnOnce(*mut u8)) -> bool {
-    let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, len) else {
-        return false;
-    };
-    let ptr = GlobalLock(memory) as *mut u8;
-    if !ptr.is_null() {
-        copy(ptr);
-        let _ = GlobalUnlock(memory);
-        if SetClipboardData(format, HANDLE(memory.0)).is_ok() {
-            return true;
+impl Drop for ClipboardBitmap {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = GlobalFree(self.0);
+            }
         }
     }
-    let _ = GlobalFree(memory);
-    false
+}
+
+#[cfg(test)]
+#[test]
+fn packs_only_the_selected_rows_in_windows_bitmap_order() {
+    let frame = [
+        1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 11, 12, 13, 0, 14, 15, 16, 0, 17, 18, 19, 0,
+    ];
+    let packed = ClipboardBitmap::from_bgra(
+        &frame,
+        3,
+        RECT {
+            left: 1,
+            top: 0,
+            right: 3,
+            bottom: 2,
+        },
+    )
+    .unwrap();
+    unsafe {
+        let ptr = GlobalLock(packed.0).cast::<BITMAPINFOHEADER>();
+        assert!(!ptr.is_null());
+        let header = ptr.read_unaligned();
+        let (width, height, depth) = (header.biWidth, header.biHeight, header.biBitCount);
+        assert_eq!((width, height, depth), (2, 2, 32));
+        assert_eq!(
+            std::slice::from_raw_parts(ptr.add(1).cast::<u8>(), 16),
+            &[14, 15, 16, 255, 17, 18, 19, 255, 4, 5, 6, 255, 7, 8, 9, 255],
+        );
+        let _ = GlobalUnlock(packed.0);
+    }
 }
 
 pub fn save_crop_png(screen: &CapturedScreen, rect: RECT, path: &Path) -> Result<(), String> {

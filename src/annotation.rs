@@ -397,7 +397,7 @@ fn average_color(screen: &CapturedScreen, rect: RECT) -> COLORREF {
     for y in rect.top..rect.bottom {
         let start = (y as usize * screen.width as usize + rect.left as usize) * 4;
         let end = start + (rect.right - rect.left) as usize * 4;
-        for pixel in screen.bgra[start..end].chunks_exact(4) {
+        for pixel in screen.bgra.pixels()[start..end].chunks_exact(4) {
             sums[0] += pixel[0] as u32;
             sums[1] += pixel[1] as u32;
             sums[2] += pixel[2] as u32;

@@ -14,7 +14,7 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
 };
-use windows::Win32::Foundation::{BOOL, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{BOOL, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
@@ -30,8 +30,10 @@ use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+use crate::dib::Dib;
 
 const LUT_MAX: usize = 16384;
 
@@ -75,13 +77,12 @@ impl Default for DisplayHdrInfo {
     }
 }
 
-#[derive(Clone)]
 pub struct CapturedScreen {
     pub width: u32,
     pub height: u32,
     pub monitor_rect: RECT,
 
-    pub bgra: Vec<u8>,
+    pub bgra: Dib,
     pub hdr_info: DisplayHdrInfo,
     pub capture_ms: f64,
 }
@@ -98,7 +99,7 @@ impl CapturedScreen {
         let stride = (self.width * 4) as usize;
         for y in y0..(y0 + ch) {
             let row_start = (y as usize) * stride + (x0 as usize) * 4;
-            out.extend_from_slice(&self.bgra[row_start..row_start + (cw as usize) * 4]);
+            out.extend_from_slice(&self.bgra.pixels()[row_start..row_start + (cw as usize) * 4]);
         }
         (cw, ch, out)
     }
@@ -254,14 +255,33 @@ pub fn query_display_hdr_info(target_device: &str) -> DisplayHdrInfo {
     }
 }
 
+struct CaptureApartment(bool);
+
+impl CaptureApartment {
+    fn enter() -> Result<Self> {
+        match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+            Ok(()) => Ok(Self(true)),
+            // A caller can already have an apartment with a different threading model.
+            Err(error) if error.code() == RPC_E_CHANGED_MODE => Ok(Self(false)),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Drop for CaptureApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { RoUninitialize() };
+        }
+    }
+}
+
 pub fn capture_active_monitor() -> Result<CapturedScreen> {
     let t0 = Instant::now();
     let (hmon, mon_rect, dev_name) = target_monitor_under_cursor();
     let hdr_info = query_display_hdr_info(&dev_name);
 
-    unsafe {
-        let _ = RoInitialize(RO_INIT_MULTITHREADED);
-    }
+    let _apartment = CaptureApartment::enter()?;
 
     let mut d3d_dev: Option<ID3D11Device> = None;
     let mut d3d_ctx: Option<ID3D11DeviceContext> = None;
@@ -333,13 +353,14 @@ pub fn capture_active_monitor() -> Result<CapturedScreen> {
 
     unsafe { d3d_ctx.CopyResource(&staging, &tex) };
 
+    let mut bitmap = Dib::new(desc.Width, desc.Height)?;
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     unsafe { d3d_ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
 
     let w = desc.Width as usize;
     let h = desc.Height as usize;
     let pitch = mapped.RowPitch as usize;
-    let mut bgra = vec![0u8; w * h * 4];
+    let bgra = bitmap.pixels_mut();
 
     if hdr_info.hdr_enabled {
         let lut = linear_to_srgb_lut();
@@ -392,7 +413,7 @@ pub fn capture_active_monitor() -> Result<CapturedScreen> {
         width: desc.Width,
         height: desc.Height,
         monitor_rect: mon_rect,
-        bgra,
+        bgra: bitmap,
         hdr_info,
         capture_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
