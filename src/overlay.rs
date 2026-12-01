@@ -6,30 +6,38 @@ use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
-    DrawTextW, EndPaint, GdiFlush, GetTextExtentPoint32W, InvalidateRect, MonitorFromPoint,
-    SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_LEFT,
-    DT_SINGLELINE, DT_VCENTER, FF_MODERN, FF_SWISS, FIXED_PITCH, FW_MEDIUM, FW_SEMIBOLD, HBITMAP,
-    HDC, HFONT, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush,
+    DeleteDC, DeleteObject, DrawTextW, EndPaint, FrameRect, GdiFlush, GetTextExtentPoint32W,
+    InvalidateRect, MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, UpdateWindow,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_MODERN,
+    FF_SWISS, FIXED_PITCH, FW_MEDIUM, FW_SEMIBOLD, HBITMAP, HDC, HFONT, MONITOR_DEFAULTTONEAREST,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, VK_C, VK_ESCAPE, VK_F, VK_RETURN, VK_S,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_C, VK_CONTROL, VK_ESCAPE, VK_F,
+    VK_RETURN, VK_S, VK_SHIFT, VK_TAB, VK_Y, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
     GetWindowLongPtrW, LoadCursorW, RegisterClassW, SetCursor, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
     GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL, IDC_SIZENESW,
-    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_CREATE, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SWP_SHOWWINDOW, SW_SHOW, WM_CAPTURECHANGED, WM_COMMAND,
+    WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW,
+    WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, EN_CHANGE};
 
+use crate::annotation::{Editor, Tool};
 use crate::capture::CapturedScreen;
-use crate::clipboard::{copy_crop_to_clipboard, prompt_save_png_dialog, save_crop_png};
+use crate::clipboard::{prompt_save_png_dialog, Crop};
+use crate::dialog::show_error;
+use crate::edit_bar::{Action, EditBar};
+use crate::text_input::{TextInput, WM_TEXT_FINISH, WM_TEXT_LAYOUT};
 use crate::ui_draw::{Canvas, Rgba};
 
 const COL_SURFACE: Rgba = Rgba::new(17, 19, 23, 244);
@@ -120,6 +128,11 @@ struct OverlayState {
     bar_rect: RECT,
     divider_x: i32,
     buttons: Vec<ButtonLayout>,
+    editor: Editor,
+    text_input: Option<TextInput>,
+    edit_bar: EditBar,
+    window_targets: Vec<RECT>,
+    window_hint: Option<RECT>,
     on_close_cb: Option<Box<dyn FnOnce()>>,
 }
 
@@ -200,6 +213,7 @@ impl OverlayState {
 
     fn compute_toolbar(&mut self) {
         self.buttons.clear();
+        self.edit_bar.hide();
         if !self.sel_valid() || self.drag_mode != DragMode::None {
             return;
         }
@@ -208,9 +222,9 @@ impl OverlayState {
         let sh = self.screen.height as i32;
 
         let tmp_dc = unsafe { CreateCompatibleDC(HDC::default()) };
-        let w_copy = measure_text_w(tmp_dc, self.font_ui_bold, "Copiar");
-        let w_save = measure_text_w(tmp_dc, self.font_ui_med, "Salvar");
-        let w_full = measure_text_w(tmp_dc, self.font_ui_med, "Tela");
+        let w_copy = measure_text_w(tmp_dc, self.font_ui_bold, "完成");
+        let w_save = measure_text_w(tmp_dc, self.font_ui_med, "保存");
+        let w_full = measure_text_w(tmp_dc, self.font_ui_med, "全屏");
         let w_kbd_s = measure_text_w(tmp_dc, self.font_keycap, "S");
         let w_kbd_f = measure_text_w(tmp_dc, self.font_keycap, "F");
         let w_kbd_esc = measure_text_w(tmp_dc, self.font_keycap, "Esc");
@@ -246,7 +260,7 @@ impl OverlayState {
         let specs = [
             Spec {
                 kind: ToolbarBtn::Copy,
-                label: "Copiar",
+                label: "完成",
                 keycap: "C",
                 label_w: w_copy,
                 kbd_w: cw_c + kbd_gap + arrow_w,
@@ -258,7 +272,7 @@ impl OverlayState {
             },
             Spec {
                 kind: ToolbarBtn::Save,
-                label: "Salvar",
+                label: "保存",
                 keycap: "S",
                 label_w: w_save,
                 kbd_w: (w_kbd_s + kbd_pad_x * 2).max(self.px(19.0)),
@@ -270,7 +284,7 @@ impl OverlayState {
             },
             Spec {
                 kind: ToolbarBtn::Full,
-                label: "Tela",
+                label: "全屏",
                 keycap: "F",
                 label_w: w_full,
                 kbd_w: (w_kbd_f + kbd_pad_x * 2).max(self.px(19.0)),
@@ -318,13 +332,19 @@ impl OverlayState {
 
         let mut bar_x = (r.right - total_w).max(r.left);
         bar_x = bar_x.clamp(margin, (sw - total_w - margin).max(margin));
-        let bar_y = if r.bottom + margin + bar_h <= sh - margin {
+        let edit_height = EditBar::height(self.scale);
+        let edit_gap = self.px(4.0);
+        let stack = bar_h + edit_gap + edit_height;
+        let edit_y = if r.bottom + margin + stack <= sh - margin {
             r.bottom + margin
-        } else if r.top - margin - bar_h >= margin {
-            r.top - margin - bar_h
+        } else if r.top - margin - stack >= margin {
+            r.top - margin - stack
         } else {
-            (r.bottom - bar_h - self.px(14.0)).max(margin)
+            (r.bottom.min(sh - margin) - stack).max(margin)
         };
+        self.edit_bar
+            .layout(sw, bar_x + total_w, edit_y, self.scale);
+        let bar_y = edit_y + edit_height + edit_gap;
 
         self.bar_rect = RECT {
             left: bar_x,
@@ -403,6 +423,65 @@ impl OverlayState {
         None
     }
 
+    fn window_at(&self, x: i32, y: i32) -> Option<RECT> {
+        self.window_targets
+            .iter()
+            .copied()
+            .find(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+    }
+
+    fn inside_selection(&self, x: i32, y: i32) -> bool {
+        let r = self.normalized_sel();
+        self.sel_valid() && x >= r.left && x < r.right && y >= r.top && y < r.bottom
+    }
+
+    fn selection_point(&self, x: i32, y: i32) -> POINT {
+        let r = self.normalized_sel();
+        POINT {
+            x: x.clamp(r.left, r.right - 1),
+            y: y.clamp(r.top, r.bottom - 1),
+        }
+    }
+
+    fn export_crop(&self) -> Result<Crop, String> {
+        let r = self.normalized_sel();
+        let mut crop = Crop::from_screen(&self.screen, r);
+        if !self.editor.can_undo() {
+            return Ok(crop);
+        }
+        let (bitmap, bits) = create_topdown_dib(crop.width, crop.height, Some(&crop.bgra));
+        unsafe {
+            if bitmap.is_invalid() || bits.is_null() {
+                return Err("无法分配标注图像，请缩小选区后重试。".into());
+            }
+            let dc = CreateCompatibleDC(HDC::default());
+            if dc.is_invalid() {
+                let _ = DeleteObject(bitmap);
+                return Err("无法建立标注绘制缓冲区。".into());
+            }
+            let old = SelectObject(dc, bitmap);
+            self.editor.draw(
+                dc,
+                &self.screen,
+                r,
+                POINT {
+                    x: r.left,
+                    y: r.top,
+                },
+                false,
+            );
+            let _ = GdiFlush();
+            std::ptr::copy_nonoverlapping(bits, crop.bgra.as_mut_ptr(), crop.bgra.len());
+            SelectObject(dc, old);
+            let _ = DeleteDC(dc);
+            let _ = DeleteObject(bitmap);
+        }
+        for pixel in crop.bgra.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+        Ok(crop)
+    }
+
     fn render_frame(&self, mem_dc: HDC, src_dc: HDC) {
         let w = self.screen.width as i32;
         let h = self.screen.height as i32;
@@ -412,8 +491,14 @@ impl OverlayState {
             let old_src = SelectObject(src_dc, self.bmp_dim);
             let _ = BitBlt(mem_dc, 0, 0, w, h, src_dc, 0, 0, SRCCOPY);
 
-            if self.sel_valid() {
-                let r = self.normalized_sel();
+            let bright = if self.sel_valid() {
+                Some(self.normalized_sel())
+            } else if self.drag_mode == DragMode::None {
+                self.window_hint
+            } else {
+                None
+            };
+            if let Some(r) = bright {
                 SelectObject(src_dc, self.bmp_bright);
                 let _ = BitBlt(
                     mem_dc,
@@ -428,6 +513,15 @@ impl OverlayState {
                 );
             }
             SelectObject(src_dc, old_src);
+            if self.sel_valid() {
+                self.editor.draw(
+                    mem_dc,
+                    &self.screen,
+                    self.normalized_sel(),
+                    POINT::default(),
+                    true,
+                );
+            }
             let _ = GdiFlush();
         }
 
@@ -582,6 +676,19 @@ impl OverlayState {
             }
             dim_pill_info = Some((pr, dim_str, hdr));
         } else {
+            if let Some(r) = self
+                .window_hint
+                .filter(|_| self.drag_mode == DragMode::None)
+            {
+                let color = Rgba::rgb(41, 213, 129);
+                let t = self.px(2.0).max(1);
+                let rw = r.right - r.left;
+                let rh = r.bottom - r.top;
+                canvas.fill_rect_i32(r.left, r.top, rw, t, color);
+                canvas.fill_rect_i32(r.left, r.bottom - t, rw, t, color);
+                canvas.fill_rect_i32(r.left, r.top, t, rh, color);
+                canvas.fill_rect_i32(r.right - t, r.top, t, rh, color);
+            }
             let hl = compute_hint_layout(self, mem_dc, w);
             let hr = hl.bar;
             let hw = (hr.right - hr.left) as f32;
@@ -770,6 +877,8 @@ impl OverlayState {
             }
         }
 
+        self.edit_bar.paint(&mut canvas, &self.editor, self.scale);
+
         unsafe {
             SetBkMode(mem_dc, TRANSPARENT);
 
@@ -814,7 +923,7 @@ impl OverlayState {
                 let mut r1 = hl.txt_drag;
                 draw_str(
                     mem_dc,
-                    "Arraste para recortar",
+                    "单击选窗口，拖动框选",
                     &mut r1,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                 );
@@ -822,14 +931,14 @@ impl OverlayState {
                 let mut r2 = hl.txt_full;
                 draw_str(
                     mem_dc,
-                    "Tela toda",
+                    "全屏",
                     &mut r2,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                 );
                 let mut r3 = hl.txt_esc;
                 draw_str(
                     mem_dc,
-                    "Sair",
+                    "取消",
                     &mut r3,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                 );
@@ -898,6 +1007,8 @@ impl OverlayState {
                 }
                 SelectObject(mem_dc, old_f);
             }
+            self.edit_bar
+                .draw_labels(mem_dc, self.font_ui_med, &self.editor);
             let _ = GdiFlush();
         }
     }
@@ -915,9 +1026,9 @@ struct HintLayout {
 }
 
 fn compute_hint_layout(st: &OverlayState, dc: HDC, screen_w: i32) -> HintLayout {
-    let w_drag = measure_text_w(dc, st.font_ui_med, "Arraste para recortar");
-    let w_full = measure_text_w(dc, st.font_ui_med, "Tela toda");
-    let w_esc = measure_text_w(dc, st.font_ui_med, "Sair");
+    let w_drag = measure_text_w(dc, st.font_ui_med, "单击选窗口，拖动框选");
+    let w_full = measure_text_w(dc, st.font_ui_med, "全屏");
+    let w_esc = measure_text_w(dc, st.font_ui_med, "取消");
     let w_kf = (measure_text_w(dc, st.font_keycap, "F") + st.px(12.0)).max(st.px(19.0));
     let w_ke = (measure_text_w(dc, st.font_keycap, "Esc") + st.px(12.0)).max(st.px(28.0));
 
@@ -1062,7 +1173,12 @@ fn make_dimmed_bgra(bgra: &[u8]) -> Vec<u8> {
     dim
 }
 
-fn create_ui_font(face_name: &str, px_height: i32, weight: i32, monospace: bool) -> HFONT {
+pub(crate) fn create_ui_font(
+    face_name: &str,
+    px_height: i32,
+    weight: i32,
+    monospace: bool,
+) -> HFONT {
     let wide: Vec<u16> = face_name.encode_utf16().chain(std::iter::once(0)).collect();
     let mut face = [0u16; 32];
     let n = wide.len().min(32);
@@ -1145,13 +1261,13 @@ fn build_overlay_state(
     let (bmp_back, back_bits) = create_topdown_dib(screen.width, screen.height, None);
 
     let font_ui_bold = create_ui_font(
-        "Segoe UI",
+        "Microsoft YaHei UI",
         (14.0 * scale).round() as i32,
         FW_SEMIBOLD.0 as i32,
         false,
     );
     let font_ui_med = create_ui_font(
-        "Segoe UI",
+        "Microsoft YaHei UI",
         (14.0 * scale).round() as i32,
         FW_MEDIUM.0 as i32,
         false,
@@ -1189,6 +1305,11 @@ fn build_overlay_state(
         bar_rect: RECT::default(),
         divider_x: 0,
         buttons: Vec::new(),
+        editor: Editor::default(),
+        text_input: None,
+        edit_bar: EditBar::default(),
+        window_targets: Vec::new(),
+        window_hint: None,
         on_close_cb: on_close,
     }
 }
@@ -1248,6 +1369,7 @@ fn ensure_overlay_class(hinst: HINSTANCE) {
         let class_name: Vec<u16> = "HdrSnipOverlayWnd\0".encode_utf16().collect();
         unsafe {
             let wc = WNDCLASSW {
+                hIcon: crate::app_icon::load(false),
                 style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
                 lpfnWndProc: Some(overlay_wnd_proc),
                 hInstance: hinst,
@@ -1266,17 +1388,23 @@ pub fn show_overlay(screen: CapturedScreen, on_close: impl FnOnce() + 'static) {
     ensure_overlay_class(hinst);
 
     let mon = screen.monitor_rect;
-    let state = Box::new(build_overlay_state(screen, Some(Box::new(on_close))));
+    let mut state = Box::new(build_overlay_state(screen, Some(Box::new(on_close))));
+    state.window_targets = crate::window_targets::snapshot(mon);
+    let mut cursor = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut cursor);
+    }
+    state.window_hint = state.window_at(cursor.x - mon.left, cursor.y - mon.top);
     let state_ptr = Box::into_raw(state);
 
     let class_name: Vec<u16> = "HdrSnipOverlayWnd\0".encode_utf16().collect();
-    let title: Vec<u16> = "HDR Snip\0".encode_utf16().collect();
+    let title: Vec<u16> = "HDR 截图\0".encode_utf16().collect();
     unsafe {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title.as_ptr()),
-            WS_POPUP,
+            WS_POPUP | WS_CLIPCHILDREN,
             mon.left,
             mon.top,
             mon.right - mon.left,
@@ -1315,44 +1443,138 @@ fn get_state<'a>(hwnd: HWND) -> Option<&'a mut OverlayState> {
     }
 }
 
-fn execute_action(hwnd: HWND, st: &mut OverlayState, action: ToolbarBtn) {
-    match action {
-        ToolbarBtn::Copy => {
-            if st.sel_valid() {
-                let r = st.normalized_sel();
-                let _ = copy_crop_to_clipboard(&st.screen, r);
-            }
-            unsafe {
-                let _ = DestroyWindow(hwnd);
+fn start_text(hwnd: HWND, point: POINT) {
+    let Some((selection, style, background)) = get_state(hwnd).map(|st| {
+        (
+            st.normalized_sel(),
+            st.editor.text_style(st.scale),
+            st.bmp_back,
+        )
+    }) else {
+        return;
+    };
+    unsafe {
+        let _ = InvalidateRect(hwnd, None, false);
+        let _ = UpdateWindow(hwnd);
+    }
+    match TextInput::new(hwnd, point, selection, style, background) {
+        Ok(input) => {
+            let child = input.hwnd;
+            if let Some(st) = get_state(hwnd) {
+                st.text_input = Some(input);
+                unsafe {
+                    let _ = ShowWindow(child, SW_SHOW);
+                    let _ = SetFocus(child);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             }
         }
-        ToolbarBtn::Save => {
-            if st.sel_valid() {
-                let r = st.normalized_sel();
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
+        Err(error) => show_error(hwnd, &format!("无法打开文字输入框：{error}")),
+    }
+}
+
+fn reflow_text(hwnd: HWND, child: LPARAM) {
+    let Some(st) = get_state(hwnd) else { return };
+    let Some(input) = st
+        .text_input
+        .as_mut()
+        .filter(|input| input.hwnd.0 as isize == child.0)
+    else {
+        return;
+    };
+    let bounds = input.measure_bounds();
+    if bounds == input.bounds {
+        return;
+    }
+    input.prepare_bounds(bounds, st.bmp_back);
+    let child = input.hwnd;
+    TextInput::apply_bounds(child, bounds);
+    unsafe {
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+fn finish_text(hwnd: HWND, commit: bool) {
+    if commit {
+        if let Some(child) =
+            get_state(hwnd).and_then(|st| st.text_input.as_ref().map(|input| input.hwnd))
+        {
+            TextInput::complete_composition(child);
+            reflow_text(hwnd, LPARAM(child.0 as isize));
+        }
+    }
+    let Some(input) = get_state(hwnd).and_then(|st| st.text_input.take()) else {
+        return;
+    };
+    if commit {
+        let text = input.contents();
+        if let Some(st) = get_state(hwnd) {
+            st.editor.text(input.origin, &text, input.style);
+        }
+    }
+    drop(input);
+    unsafe {
+        let _ = SetFocus(hwnd);
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+fn execute_action(hwnd: HWND, action: ToolbarBtn) {
+    match action {
+        ToolbarBtn::Copy | ToolbarBtn::Save => {
+            let Some(crop) = get_state(hwnd)
+                .filter(|st| st.sel_valid())
+                .map(|st| st.export_crop())
+            else {
+                return;
+            };
+            let crop = match crop {
+                Ok(crop) => crop,
+                Err(reason) => {
+                    show_error(hwnd, &reason);
+                    return;
                 }
-                if let Some(path) = prompt_save_png_dialog(HWND::default()) {
-                    let _ = save_crop_png(&st.screen, r, &path);
-                    let _ = copy_crop_to_clipboard(&st.screen, r);
+            };
+            if action == ToolbarBtn::Save {
+                if let Some(path) = prompt_save_png_dialog(hwnd) {
+                    match crop.save(&path) {
+                        Ok(()) => {
+                            if let Err(reason) = crop.copy(hwnd) {
+                                show_error(hwnd, &format!("文件已保存。{reason}"));
+                            }
+                        }
+                        Err(reason) => {
+                            show_error(hwnd, &format!("保存截图失败：{reason}"));
+                            return;
+                        }
+                    }
+                } else {
+                    return;
                 }
+            } else if let Err(reason) = crop.copy(hwnd) {
+                show_error(hwnd, &reason);
+                return;
             }
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
         }
         ToolbarBtn::Full => {
-            st.has_selection = true;
-            st.sel = RECT {
-                left: 0,
-                top: 0,
-                right: st.screen.width as i32,
-                bottom: st.screen.height as i32,
-            };
-            st.drag_mode = DragMode::None;
-            st.compute_toolbar();
-            unsafe {
-                let _ = InvalidateRect(hwnd, None, false);
+            if let Some(st) = get_state(hwnd) {
+                st.has_selection = true;
+                st.sel = RECT {
+                    left: 0,
+                    top: 0,
+                    right: st.screen.width as i32,
+                    bottom: st.screen.height as i32,
+                };
+                st.drag_mode = DragMode::None;
+                st.editor.cancel_stroke();
+                st.compute_toolbar();
+                unsafe {
+                    let _ = ReleaseCapture();
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             }
         }
         ToolbarBtn::Cancel => unsafe {
@@ -1375,6 +1597,17 @@ fn paint_overlay(hwnd: HWND, st: &OverlayState) {
         st.render_frame(mem_dc, src_dc);
 
         let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+        if let Some(input) = &st.text_input {
+            let r = RECT {
+                left: input.bounds.left - 2,
+                top: input.bounds.top - 2,
+                right: input.bounds.right + 2,
+                bottom: input.bounds.bottom + 2,
+            };
+            let brush = CreateSolidBrush(colorref(62, 203, 141));
+            FrameRect(hdc, &r, brush);
+            let _ = DeleteObject(brush);
+        }
 
         let _ = DeleteDC(src_dc);
         SelectObject(mem_dc, old_mem);
@@ -1387,6 +1620,144 @@ fn mouse_xy(lp: LPARAM) -> (i32, i32) {
     let x = (lp.0 & 0xFFFF) as i16 as i32;
     let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
     (x, y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::DisplayHdrInfo;
+    use windows::Win32::Graphics::Gdi::GetPixel;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageW, PRF_CLIENT, PRF_ERASEBKGND, WM_PRINT,
+    };
+
+    fn fixture() -> OverlayState {
+        let width = 720;
+        let height = 480;
+        let mut bgra = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                bgra.extend([(x % 192) as u8, (y % 128) as u8, 55, 255]);
+            }
+        }
+        let mut state = build_overlay_state(
+            CapturedScreen {
+                width,
+                height,
+                bgra,
+                monitor_rect: RECT {
+                    left: 0,
+                    top: 0,
+                    right: width as i32,
+                    bottom: height as i32,
+                },
+                hdr_info: DisplayHdrInfo::default(),
+                capture_ms: 0.0,
+            },
+            None,
+        );
+        state.has_selection = true;
+        state.sel = RECT {
+            left: 40,
+            top: 30,
+            right: 500,
+            bottom: 300,
+        };
+        state.compute_toolbar();
+        state
+    }
+
+    #[test]
+    fn all_annotations_render_into_the_crop_and_undo_redo_are_lossless() {
+        let tools = [
+            (Tool::Rectangle, (60, 54), (130, 102)),
+            (Tool::Ellipse, (160, 54), (230, 102)),
+            (Tool::Arrow, (260, 94), (315, 54)),
+            (Tool::Pen, (60, 155), (135, 192)),
+            (Tool::Mosaic, (170, 155), (230, 170)),
+            (Tool::Text, (260, 155), (0, 0)),
+        ];
+        let mut state = fixture();
+        let mut previous = state.export_crop().unwrap().bgra;
+        for (tool, (x1, y1), (x2, y2)) in tools {
+            state.editor.tool = tool;
+            if tool == Tool::Text {
+                state.editor.text(
+                    POINT { x: x1, y: y1 },
+                    "中文 & ASCII\r\n第二行",
+                    state.editor.text_style(1.0),
+                );
+            } else {
+                state.editor.begin(POINT { x: x1, y: y1 }, 1.0);
+                state.editor.finish(POINT { x: x2, y: y2 });
+            }
+            let crop = state.export_crop().unwrap();
+            assert_eq!((crop.width, crop.height), (460, 270));
+            assert_ne!(crop.bgra, previous, "{tool:?} was missing from the export");
+            assert!(crop.bgra.chunks_exact(4).all(|p| p[3] == 255));
+            state.editor.undo();
+            assert_eq!(state.export_crop().unwrap().bgra, previous);
+            state.editor.redo();
+            assert_eq!(state.export_crop().unwrap().bgra, crop.bgra);
+            previous = crop.bgra;
+        }
+    }
+
+    #[test]
+    fn empty_inline_editor_shows_the_captured_pixels_behind_it() {
+        let st = Box::new(fixture());
+        let anchor = POINT { x: 60, y: 85 };
+        let style = st.editor.text_style(1.0);
+        let selection = st.sel;
+        let source = st.bmp_bright;
+        let instance: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap().into() };
+        ensure_overlay_class(instance);
+        unsafe {
+            let owner = CreateWindowExW(
+                Default::default(),
+                windows::core::w!("HdrSnipOverlayWnd"),
+                windows::core::w!(""),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                720,
+                480,
+                HWND::default(),
+                None,
+                instance,
+                Some(Box::into_raw(st).cast()),
+            )
+            .unwrap();
+            let entry = TextInput::new(owner, anchor, selection, style, source).unwrap();
+            let width = entry.bounds.right - entry.bounds.left;
+            let height = entry.bounds.bottom - entry.bounds.top;
+            let child = entry.hwnd;
+            get_state(owner).unwrap().text_input = Some(entry);
+            let dc = CreateCompatibleDC(HDC::default());
+            let (bitmap, _) = create_topdown_dib(width as u32, height as u32, None);
+            let previous = SelectObject(dc, bitmap);
+            SendMessageW(
+                child,
+                WM_PRINT,
+                WPARAM(dc.0 as usize),
+                LPARAM((PRF_CLIENT | PRF_ERASEBKGND) as isize),
+            );
+            for (x, y) in [(2, 2), (width - 5, height - 5)] {
+                assert_eq!(
+                    GetPixel(dc, x, y),
+                    colorref(
+                        55,
+                        ((anchor.y + y) % 128) as u8,
+                        ((anchor.x + x) % 192) as u8
+                    )
+                );
+            }
+            SelectObject(dc, previous);
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(dc);
+            DestroyWindow(owner).unwrap();
+        }
+    }
 }
 
 unsafe extern "system" fn overlay_wnd_proc(
@@ -1402,6 +1773,31 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_CTLCOLOREDIT => {
+            if let Some(input) = get_state(hwnd).and_then(|st| st.text_input.as_ref()) {
+                if input.hwnd.0 as isize == lparam.0 {
+                    return input.colors(HDC(wparam.0 as *mut _));
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_COMMAND if ((wparam.0 >> 16) & 0xffff) as u32 == EN_CHANGE => {
+            let _ = PostMessageW(hwnd, WM_TEXT_LAYOUT, WPARAM(0), lparam);
+            LRESULT(0)
+        }
+        WM_TEXT_LAYOUT => {
+            reflow_text(hwnd, lparam);
+            LRESULT(0)
+        }
+        WM_TEXT_FINISH => {
+            let is_current = get_state(hwnd)
+                .and_then(|st| st.text_input.as_ref())
+                .is_some_and(|input| input.hwnd.0 as isize == lparam.0);
+            if is_current {
+                finish_text(hwnd, wparam.0 != 0);
+            }
+            LRESULT(0)
+        }
         WM_PAINT => {
             if let Some(st) = get_state(hwnd) {
                 paint_overlay(hwnd, st);
@@ -1414,8 +1810,12 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let _ = GetCursorPos(&mut pt);
                 let x = pt.x - st.screen.monitor_rect.left;
                 let y = pt.y - st.screen.monitor_rect.top;
-                let cur_id = if st.hit_toolbar(x, y).is_some() {
+                let cur_id = if st.hit_toolbar(x, y).is_some() || st.edit_bar.hit(x, y).is_some() {
                     IDC_HAND
+                } else if (st.editor.tool != Tool::Select && st.inside_selection(x, y))
+                    || st.editor.is_drawing()
+                {
+                    IDC_CROSS
                 } else {
                     match st.hit_handle(x, y) {
                         DragMode::ResizeNW | DragMode::ResizeSE => IDC_SIZENWSE,
@@ -1440,10 +1840,36 @@ unsafe extern "system" fn overlay_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_LBUTTONDOWN => {
+            let was_editing = get_state(hwnd).is_some_and(|st| st.text_input.is_some());
+            if was_editing {
+                finish_text(hwnd, true);
+            }
             if let Some(st) = get_state(hwnd) {
                 let (x, y) = mouse_xy(lparam);
+                st.edit_bar.clear_focus();
                 if let Some(btn) = st.hit_toolbar(x, y) {
-                    execute_action(hwnd, st, btn);
+                    execute_action(hwnd, btn);
+                    return LRESULT(0);
+                }
+                if st.edit_bar.covers(x, y) {
+                    if let Some(action) = st.edit_bar.hit(x, y) {
+                        action.apply(&mut st.editor);
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+                if was_editing {
+                    return LRESULT(0);
+                }
+                if st.editor.tool != Tool::Select && st.inside_selection(x, y) {
+                    let point = POINT { x, y };
+                    if st.editor.tool == Tool::Text {
+                        start_text(hwnd, point);
+                    } else {
+                        st.editor.begin(point, st.scale);
+                        SetCapture(hwnd);
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
                     return LRESULT(0);
                 }
                 let hit = st.hit_handle(x, y);
@@ -1453,7 +1879,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                     st.orig_sel = st.normalized_sel();
                     st.sel = st.orig_sel;
                     st.buttons.clear();
+                    st.edit_bar.hide();
                 } else {
+                    st.editor.clear();
                     st.has_selection = true;
                     st.drag_mode = DragMode::Creating;
                     st.anchor = POINT { x, y };
@@ -1464,6 +1892,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                         bottom: y,
                     };
                     st.buttons.clear();
+                    st.edit_bar.hide();
                 }
                 SetCapture(hwnd);
                 let _ = InvalidateRect(hwnd, None, false);
@@ -1473,6 +1902,11 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_MOUSEMOVE => {
             if let Some(st) = get_state(hwnd) {
                 let (x, y) = mouse_xy(lparam);
+                if st.editor.is_drawing() {
+                    st.editor.update(st.selection_point(x, y));
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
                 let sw = st.screen.width as i32;
                 let sh = st.screen.height as i32;
                 let cx = x.clamp(0, sw);
@@ -1480,7 +1914,14 @@ unsafe extern "system" fn overlay_wnd_proc(
                 match st.drag_mode {
                     DragMode::None => {
                         let hov = st.hit_toolbar(x, y);
-                        if hov != st.hover_btn {
+                        let window = if st.sel_valid() {
+                            None
+                        } else {
+                            st.window_at(x, y)
+                        };
+                        let window_changed = window != st.window_hint;
+                        st.window_hint = window;
+                        if st.edit_bar.hover(x, y) || hov != st.hover_btn || window_changed {
                             st.hover_btn = hov;
                             let _ = InvalidateRect(hwnd, None, false);
                         }
@@ -1547,16 +1988,49 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_LBUTTONUP => {
             if let Some(st) = get_state(hwnd) {
-                if st.drag_mode != DragMode::None {
+                if st.editor.is_drawing() {
+                    let (x, y) = mouse_xy(lparam);
+                    st.editor.finish(st.selection_point(x, y));
                     let _ = ReleaseCapture();
+                    let _ = InvalidateRect(hwnd, None, false);
+                } else if st.drag_mode != DragMode::None {
+                    if st.drag_mode == DragMode::Creating {
+                        let (x, y) = mouse_xy(lparam);
+                        st.sel.right = x;
+                        st.sel.bottom = y;
+                        let tolerance = st.px(4.0);
+                        if (x - st.anchor.x).abs() < tolerance
+                            && (y - st.anchor.y).abs() < tolerance
+                        {
+                            if let Some(window) = st.window_at(x, y) {
+                                st.sel = window;
+                            }
+                        }
+                    }
                     st.sel = st.normalized_sel();
                     st.drag_mode = DragMode::None;
                     if !st.sel_valid() {
                         st.has_selection = false;
                         st.buttons.clear();
+                        st.edit_bar.hide();
                     } else {
                         st.compute_toolbar();
                     }
+                    let _ = ReleaseCapture();
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            if let Some(st) = get_state(hwnd) {
+                if st.editor.is_drawing() {
+                    st.editor.cancel_stroke();
+                    let _ = InvalidateRect(hwnd, None, false);
+                } else if st.drag_mode != DragMode::None {
+                    st.drag_mode = DragMode::None;
+                    st.sel = st.normalized_sel();
+                    st.compute_toolbar();
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
@@ -1565,10 +2039,14 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_LBUTTONDBLCLK => {
             if let Some(st) = get_state(hwnd) {
                 let (x, y) = mouse_xy(lparam);
-                if st.sel_valid() && st.hit_toolbar(x, y).is_none() {
+                if st.editor.tool == Tool::Select
+                    && !st.edit_bar.covers(x, y)
+                    && st.inside_selection(x, y)
+                    && st.hit_toolbar(x, y).is_none()
+                {
                     let r = st.normalized_sel();
                     if x >= r.left && x <= r.right && y >= r.top && y <= r.bottom {
-                        execute_action(hwnd, st, ToolbarBtn::Copy);
+                        execute_action(hwnd, ToolbarBtn::Copy);
                     }
                 }
             }
@@ -1581,18 +2059,42 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_KEYDOWN => {
             if let Some(st) = get_state(hwnd) {
                 let vk = wparam.0 as u16;
+                let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                 if vk == VK_ESCAPE.0 {
-                    execute_action(hwnd, st, ToolbarBtn::Cancel);
-                } else if vk == VK_RETURN.0 || vk == VK_C.0 {
-                    if st.sel_valid() {
-                        execute_action(hwnd, st, ToolbarBtn::Copy);
+                    execute_action(hwnd, ToolbarBtn::Cancel);
+                } else if st.drag_mode != DragMode::None || st.editor.is_drawing() {
+                    return LRESULT(0);
+                } else if vk == VK_TAB.0 {
+                    st.edit_bar.focus_next(shift, &st.editor);
+                    let _ = InvalidateRect(hwnd, None, false);
+                } else if vk == VK_RETURN.0 {
+                    if let Some(action) = st.edit_bar.focused_action(&st.editor) {
+                        action.apply(&mut st.editor);
+                        let _ = InvalidateRect(hwnd, None, false);
+                    } else {
+                        execute_action(hwnd, ToolbarBtn::Copy);
                     }
+                } else if vk == VK_C.0 {
+                    execute_action(hwnd, ToolbarBtn::Copy);
                 } else if vk == VK_S.0 {
-                    if st.sel_valid() {
-                        execute_action(hwnd, st, ToolbarBtn::Save);
-                    }
+                    execute_action(hwnd, ToolbarBtn::Save);
                 } else if vk == VK_F.0 {
-                    execute_action(hwnd, st, ToolbarBtn::Full);
+                    execute_action(hwnd, ToolbarBtn::Full);
+                } else if st.sel_valid() {
+                    let action = if ctrl && (vk == VK_Y.0 || (vk == VK_Z.0 && shift)) {
+                        Some(Action::Redo)
+                    } else if ctrl && vk == VK_Z.0 {
+                        Some(Action::Undo)
+                    } else if !ctrl && ((b'1' as u16)..=(b'7' as u16)).contains(&vk) {
+                        Some(Action::Tool(Tool::ALL[(vk - b'1' as u16) as usize].0))
+                    } else {
+                        None
+                    };
+                    if let Some(action) = action {
+                        action.apply(&mut st.editor);
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
             }
             LRESULT(0)

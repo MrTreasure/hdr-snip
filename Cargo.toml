@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Junior774/hdr-snip"
-description = "Tiny native Rust Windows HDR->sRGB screenshot tool with exact #FFFFFF whites, Keycap Minimal overlay, and PrintScreen / Win+Shift+S support."
+description = "Native Windows HDR-to-sRGB screenshots with annotations and configurable hotkeys."
 
 [dependencies]
 half = "2.4"
@@ -20,6 +20,7 @@ features = [
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_Com",
@@ -32,8 +33,10 @@ features = [
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Ime",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Graphics_Capture",

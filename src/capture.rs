@@ -87,28 +87,6 @@ pub struct CapturedScreen {
 }
 
 impl CapturedScreen {
-    pub fn crop_rgba(&self, rect: RECT) -> (u32, u32, Vec<u8>) {
-        let x0 = rect.left.clamp(0, self.width as i32) as u32;
-        let y0 = rect.top.clamp(0, self.height as i32) as u32;
-        let x1 = rect.right.clamp(0, self.width as i32) as u32;
-        let y1 = rect.bottom.clamp(0, self.height as i32) as u32;
-        let cw = x1.saturating_sub(x0).max(1);
-        let ch = y1.saturating_sub(y0).max(1);
-        let mut rgba = Vec::with_capacity((cw * ch * 4) as usize);
-        let stride = (self.width * 4) as usize;
-        for y in y0..(y0 + ch) {
-            let row_start = (y as usize) * stride + (x0 as usize) * 4;
-            let row = &self.bgra[row_start..row_start + (cw as usize) * 4];
-            for px in row.chunks_exact(4) {
-                rgba.push(px[2]);
-                rgba.push(px[1]);
-                rgba.push(px[0]);
-                rgba.push(255);
-            }
-        }
-        (cw, ch, rgba)
-    }
-
     pub fn crop_bgra(&self, rect: RECT) -> (u32, u32, Vec<u8>) {
         let x0 = rect.left.clamp(0, self.width as i32) as u32;
         let y0 = rect.top.clamp(0, self.height as i32) as u32;

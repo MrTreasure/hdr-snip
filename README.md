@@ -1,119 +1,32 @@
-# HDR Snip
+# HDR 截图
 
-**A tiny (~374 KB), zero-dependency native Rust screenshot tool for Windows HDR displays — true `#FFFFFF` whites, accurate sRGB colors, and a crisp Keycap Minimal crop overlay.**
+Windows 原生 Rust 截图工具。开启 HDR 玩游戏时，仍可保存或复制普通 SDR（sRGB）图片。截图和标注在本机处理。
 
-[![Platform](https://img.shields.io/badge/platform-Windows%2011%20%7C%20Windows%2010%201903%2B-0078D4?style=flat-square)](https://github.com/Junior774/hdr-snip/releases)
-[![Language](https://img.shields.io/badge/built%20with-Rust-DEA584?style=flat-square)](https://www.rust-lang.org/)
-[![Binary](https://img.shields.io/badge/binary-~374%20KB-10B981?style=flat-square)](https://github.com/Junior774/hdr-snip/releases/latest)
-[![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+## 使用
 
-<p align="center">
-  <img src="assets/comparison.svg" alt="Windows HDR screenshot comparison: Legacy BitBlt vs Snipping Tool HDR Corrector vs HDR Snip" width="100%" />
-</p>
+运行自己编译的 HDR Snip，程序会驻留在 Windows 托盘。默认按 **Alt+S** 冻结鼠标所在的显示器。单击高亮的窗口选择它，或拖动鼠标框选任意区域。
 
----
+选区工具栏提供 **矩形、椭圆、箭头、画笔、马赛克、文字**。选择工具后在图上拖动。用文字工具时，单击即可在图上输入，编辑边框随文字变化。按 Enter 或点击边框外确认，Shift+Enter 换行，Esc 取消本次输入。下方可换颜色和粗细，文字工具的粗细选项对应字号。切回 **选区** 工具可以移动或缩放选区。标注保留在原画面坐标，输出时裁剪到当前选区。
 
-## Why I Built This
+| 操作 | 快捷键 |
+| --- | --- |
+| 冻结画面并开始截图 | Alt+S（可自定义） |
+| 选择工具 | 1 到 7，顺序与工具栏一致 |
+| 撤销或重做 | Ctrl+Z / Ctrl+Y（也可 Ctrl+Shift+Z 重做） |
+| 将标注后的截图复制到剪贴板 | C、Ctrl+C 或 Enter；选区工具下也可双击选区 |
+| 保存 PNG 并复制到剪贴板 | S 或 Ctrl+S |
+| 全屏选区 | F |
+| 取消截图 | Esc 或右键 |
+| 用键盘操作标注栏 | Tab / Shift+Tab 切换控件，Enter 执行 |
 
-If you use Windows with **HDR turned on**, taking a simple screenshot is weirdly broken:
+右键托盘图标选择 **设置快捷键**，输入如 Alt+S 或 Ctrl+Shift+F9。配置按 Windows 用户保存在 %LOCALAPPDATA%\HDR Snip\hotkey.txt。注册新组合键失败时，会提示原因并保留原设置。托盘还提供立即截图、暂停快捷键和退出。
 
-1. **Classic screenshot tools** (Lightshot, legacy `BitBlt` / 8-bit capture) capture raw HDR luminance into 8-bit sRGB, causing **blown-out whites, glowing halos, and unreadable pastel UI badges**.
-2. **Windows Snipping Tool's "HDR screenshot color corrector"** fixes the overexposure by running a global HDR tone-mapper — which crushes pure `#FFFFFF` white pages (Docs, Notion, IDEs, dashboards) down into a **muddy gray-beige (`~#E3E0DB` / RGB `224`)**.
+## 编译
 
-I didn't want to disable HDR just to take clean screenshots, nor install a bloated runtime. So I built **HDR Snip** as a standalone native Rust binary (~374 KB, ~4 MB idle RAM, 0% CPU) that intercepts `PrintScreen` and `Win + Shift + S` and solves the problem mathematically at the DWM/WinRT level.
+使用 Rust stable 和支持对应目标的 Windows 构建工具（MSVC 或 GNU）。程序图标由 Windows SDK 的资源编译器生成，GNU 工具链也支持使用 windres。执行 **cargo build --release --locked**。
 
----
+运行 target\release\hdr-snip.exe 即可使用便携版。如果同时启动了上游旧版，先退出旧版托盘进程。仓库中的安装脚本用于需要全体 Windows 用户自启的场景。
 
-## How It Works
+HDR 采集沿用上游的 Windows Graphics Capture，通过 Windows 的 SDR 白点将 scRGB 映射到 sRGB。游戏高亮超过可显示范围时仍可能损失细节。独占全屏采集异常时可尝试无边框窗口模式。
 
-When you hit `PrintScreen` or `Win + Shift + S`:
-
-1. **Detects the monitor under your cursor** and queries its live HDR state and **exact SDR White Level** (`DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL` via `QueryDisplayConfig`, e.g., `240 nits = 3.00×`).
-2. **Captures in 16-bit linear float (`R16G16B16A16Float` scRGB)** via WinRT `Windows.Graphics.Capture` when HDR is enabled (or fast `BGRA8` when on an SDR monitor).
-3. **Recovers exact SDR luminance** by dividing linear scRGB channels by your display's exact SDR white multiplier and encoding exact sRGB through a precomputed **16K lookup table** (`~50 ms` full 1080p capture).
-4. **Opens a zero-flicker, pure-Rust anti-aliased overlay** (*Keycap Minimal* UI) with Per-Monitor DPI awareness so it stays sharp at any resolution or scaling (`100%`–`200%`).
-5. **Copies to the clipboard in both `CF_DIB` and `PNG` formats** so pasting works seamlessly in browsers, Discord, Slack, WhatsApp, Word, Paint, and IDEs.
-
----
-
-## Features
-
-- **Pixel-exact HDR → sRGB conversion** — pure white stays `#FFFFFF` (`255`), not `224` gray and not blown-out clipped highlights.
-- **Drop-in hotkeys** — seamlessly intercepts `PrintScreen` and `Win + Shift + S` (without popping up the Start Menu or triggering Snipping Tool).
-- **Keycap Minimal UI** — pure-Rust analytical SDF anti-aliased rounded capsules, soft drop shadows, double-contrast borders (legible on both pure white and pure black screens), corner L-brackets, and vector icons.
-- **Multi-resolution & Per-Monitor DPI aware** — works across `1080p`, `1440p`, `4K`, ultrawide, and mixed HDR/SDR multi-monitor setups.
-- **Tiny & self-contained** — single ~374 KB `.exe`, zero external DLLs or runtimes, ~4 MB RAM in the system tray, 0% idle CPU.
-- **All-users Windows installer** — one script installs into `C:\ProgramData\hdr-snip\` with shared Startup so every Windows account on the PC gets it automatically.
-
----
-
-## Installation
-
-### Option A — Quick Install (No Rust Required)
-
-1. Download **`hdr-snip.exe`** and **`install_all_users.ps1`** from the [**Latest Release**](https://github.com/Junior774/hdr-snip/releases/latest) into the same folder.
-2. **Portable mode:** just double-click `hdr-snip.exe` to run it in your system tray right away.
-3. **Install for all Windows users (auto-start on login):** run in PowerShell:
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\install_all_users.ps1
-   ```
-   *(If you previously used Lightshot or another tool bound to `PrintScreen`, close or disable it at startup so it doesn't compete for the hotkey.)*
-
-To uninstall from all users at any time:
-```powershell
-powershell -ExecutionPolicy Bypass -File .\uninstall_all_users.ps1
-```
-
-### Option B — Build from Source
-
-Requires Rust (`stable-x86_64-pc-windows-msvc`) and the Windows 10/11 SDK:
-
-```powershell
-git clone https://github.com/Junior774/hdr-snip.git
-cd hdr-snip
-cargo build --release
-```
-
-The standalone binary is produced at `target\release\hdr-snip.exe`. Run `.\install_all_users.ps1` to install it system-wide.
-
----
-
-## Usage & Shortcuts
-
-| Action | Shortcut |
-| :--- | :--- |
-| Freeze screen & open crop overlay | `PrintScreen` or `Win + Shift + S` |
-| Copy selection to clipboard (`CF_DIB` + `PNG`) | `Enter` · `C` · `Ctrl+C` · Double-click inside crop |
-| Save selection as PNG (also copies to clipboard) | `S` · `Ctrl+S` |
-| Select entire monitor | `F` |
-| Cancel & close overlay | `Esc` · Right-click |
-| Adjust selection | Drag inside to move · Drag any corner or edge to resize |
-
-**System Tray Icon:**
-- **Left-click** — capture immediately.
-- **Right-click** — shows live HDR status (`HDR ON · 240 nits (3.00× → sRGB)` or `SDR`), pause/resume hotkeys, or exit.
-
----
-
-## OS Compatibility
-
-| Platform / Version | Status | Notes |
-| :--- | :--- | :--- |
-| **Windows 11 (21H2+)** | Full support | Native borderless FP16 WGC capture, Per-Monitor DPI, all features tested. |
-| **Windows 10 (1903 – 22H2)** | Supported (minor caveat) | HDR FP16 capture works; Windows 10 briefly flashes the system WGC yellow capture border during the ~50 ms grab (`SetIsBorderRequired` was added in Win11). |
-| **Older Windows / Linux / macOS** | Planned | Tracked in [Issues](https://github.com/Junior774/hdr-snip/issues) — contributions welcome! |
-
----
-
-## Contributing
-
-Issues, PRs, and ideas are very welcome! Check the [open issues](https://github.com/Junior774/hdr-snip/issues) if you'd like to help with:
-- Borderless DXGI Desktop Duplication fallback for Windows 10 & older Windows versions
-- Automatic OS language detection (English / i18n)
-- Multi-monitor virtual desktop spanning & optional quick annotations
-
----
-
-## License
-
-Released under the [MIT License](LICENSE).
+基于 [Junior774 的 HDR Snip](https://github.com/Junior774/hdr-snip)，按 [MIT 许可证](LICENSE) 分发。
