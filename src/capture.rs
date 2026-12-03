@@ -2,10 +2,13 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use half::f16;
-use windows::core::{Interface, Result};
-use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
+use windows::core::{Interface, Result, Type};
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFramePool, GraphicsCaptureItem, IDirect3D11CaptureFramePoolStatics2,
+};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
 use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
@@ -276,6 +279,31 @@ impl Drop for CaptureApartment {
     }
 }
 
+fn create_frame_pool(
+    device: &IDirect3DDevice,
+    format: DirectXPixelFormat,
+    size: SizeInt32,
+) -> Result<Direct3D11CaptureFramePool> {
+    // The generated static method caches this factory for the whole process.
+    // Windows can unload its implementation when our capture apartment closes.
+    let factory =
+        windows::core::factory::<Direct3D11CaptureFramePool, IDirect3D11CaptureFramePoolStatics2>(
+        )?;
+    let mut pool = std::ptr::null_mut();
+    unsafe {
+        (factory.vtable().CreateFreeThreaded)(
+            factory.as_raw(),
+            device.as_raw(),
+            format,
+            2,
+            size,
+            &mut pool,
+        )
+        .ok()?;
+        Direct3D11CaptureFramePool::from_abi(pool)
+    }
+}
+
 pub fn capture_active_monitor() -> Result<CapturedScreen> {
     let t0 = Instant::now();
     let (hmon, mon_rect, dev_name) = target_monitor_under_cursor();
@@ -315,7 +343,7 @@ pub fn capture_active_monitor() -> Result<CapturedScreen> {
         DirectXPixelFormat::B8G8R8A8UIntNormalized
     };
 
-    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_dev, pixel_format, 2, size)?;
+    let pool = create_frame_pool(&winrt_dev, pixel_format, size)?;
     let session = pool.CreateCaptureSession(&item)?;
     let _ = session.SetIsBorderRequired(false);
     let _ = session.SetIsCursorCaptureEnabled(false);
@@ -417,4 +445,25 @@ pub fn capture_active_monitor() -> Result<CapturedScreen> {
         hdr_info,
         capture_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires interactive Windows Graphics Capture"]
+fn capture_again_after_releasing_the_first_frame() {
+    for index in 1..=6 {
+        eprintln!("Starting capture {index}");
+        let screen = capture_active_monitor().expect("capture failed");
+        assert!(screen.width > 0 && screen.height > 0);
+        assert_eq!(
+            screen.bgra.pixels().len(),
+            screen.width as usize * screen.height as usize * 4
+        );
+        eprintln!(
+            "Capture {index}: {}×{}, HDR={}",
+            screen.width, screen.height, screen.hdr_info.hdr_enabled
+        );
+        drop(screen);
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
