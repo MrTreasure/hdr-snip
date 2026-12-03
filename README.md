@@ -42,7 +42,7 @@ Windows 原生 Rust 截图工具。开启 HDR 玩游戏时，仍可保存或复�
 | 取消截图 | Esc 或右键 |
 | 用键盘操作标注栏 | Tab / Shift+Tab 切换控件，Enter 执行 |
 
-右键托盘图标选择 **设置快捷键**，输入如 Alt+S 或 Ctrl+Shift+F9。配置按 Windows 用户保存在 %LOCALAPPDATA%\HDR Snip\hotkey.txt。注册新组合键失败时，会提示原因并保留原设置。托盘还提供立即截图、暂停快捷键和退出。
+右键托盘图标选择 **设置快捷键**。窗口打开后直接按下新的组合键，例如 Alt+S 或 Ctrl+Shift+F9，看到识别结果后按 Enter 或点击确定保存。配置按 Windows 用户保存在 %LOCALAPPDATA%\HDR Snip\hotkey.txt。注册新组合键失败时，会提示原因并保留原设置。托盘还提供立即截图、暂停快捷键和退出。
 
 ## 编译
 

@@ -37,6 +37,14 @@ impl Default for Hotkey {
 }
 
 impl Hotkey {
+    pub fn from_keys(modifiers: HOT_KEY_MODIFIERS, key: u32) -> Option<Self> {
+        let supported = (u32::from(b'A')..=u32::from(b'Z')).contains(&key)
+            || (u32::from(b'0')..=u32::from(b'9')).contains(&key)
+            || ((0x70..=0x87).contains(&key) && key != 0x7b)
+            || NAMED_KEYS.iter().any(|&(_, code)| code == key);
+        (modifiers.0 != 0 && supported).then_some(Self { modifiers, key })
+    }
+
     pub fn parse(text: &str) -> Result<Self, &'static str> {
         const BAD_FORMAT: &str = "请输入至少一个修饰键和一个主键，例如 Alt+S 或 Ctrl+Shift+F9。";
         let mut parts = text.split('+').map(str::trim).peekable();
@@ -58,8 +66,7 @@ impl Hotkey {
                         .map(|(_, code)| *code),
                 };
                 return key
-                    .filter(|_| modifiers.0 != 0)
-                    .map(|key| Self { modifiers, key })
+                    .and_then(|key| Self::from_keys(modifiers, key))
                     .ok_or(BAD_FORMAT);
             }
             let modifier = match part.to_ascii_lowercase().as_str() {

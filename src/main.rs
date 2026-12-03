@@ -38,8 +38,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
 };
 
-use crate::dialog::{edit_prompt, show_error, wide};
-use crate::hotkey::{Hotkey, HotkeyState};
+use crate::dialog::{record_hotkey, show_error, wide};
+use crate::hotkey::HotkeyState;
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_CAPTURE_AFTER_MENU: u32 = WM_APP + 2;
@@ -84,28 +84,32 @@ fn refresh_tray_tooltip(hwnd: HWND) {
 }
 
 fn configure_hotkey(hwnd: HWND) {
-    let mut current = HOTKEY.with(|state| state.borrow().key.to_string());
-    loop {
-        let Some(input) = edit_prompt(
-            hwnd,
-            "设置截图快捷键",
-            "输入组合键，例如 Alt+S 或 Ctrl+Shift+F9。\n支持字母、数字、功能键及常用导航键。",
-            &current,
-            None,
-        ) else {
-            return;
-        };
-        current = input;
-        let result = Hotkey::parse(&current)
-            .map_err(str::to_owned)
-            .and_then(|key| HOTKEY.with(|state| state.borrow_mut().change(hwnd, key)));
-        match result {
-            Ok(()) => {
-                refresh_tray_tooltip(hwnd);
-                return;
-            }
-            Err(reason) => show_error(hwnd, &reason),
+    let (current, was_registered) = HOTKEY.with(|state| {
+        let mut state = state.borrow_mut();
+        let was_registered = state.active_id.is_some();
+        // Let the recording dialog receive the existing chord as well.
+        state.unregister(hwnd);
+        (state.key, was_registered)
+    });
+
+    let result = record_hotkey(hwnd, current, |key| {
+        HOTKEY.with(|state| state.borrow_mut().change(hwnd, key))
+    });
+
+    let restore = HOTKEY.with(|state| {
+        let mut state = state.borrow_mut();
+        if was_registered && state.active_id.is_none() {
+            state.resume(hwnd)
+        } else {
+            Ok(())
         }
+    });
+    refresh_tray_tooltip(hwnd);
+    if let Err(reason) = result {
+        show_error(hwnd, &reason);
+    }
+    if let Err(reason) = restore {
+        show_error(hwnd, &format!("无法恢复原快捷键：{reason}"));
     }
 }
 
