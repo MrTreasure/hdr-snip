@@ -200,10 +200,19 @@ pub fn save_crop_png(screen: &CapturedScreen, rect: RECT, path: &Path) -> Result
 }
 
 pub fn prompt_save_png_dialog(owner: HWND) -> Option<PathBuf> {
+    prompt_save_image(owner, "png")
+}
+
+pub fn prompt_save_image(owner: HWND, extension: &str) -> Option<PathBuf> {
+    let kind = if extension == "png" {
+        "截图"
+    } else {
+        "动图"
+    };
     let default_name = unsafe {
         let st: SYSTEMTIME = GetLocalTime();
         format!(
-            "截图_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}.png",
+            "{kind}_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}.{extension}",
             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
         )
     };
@@ -213,10 +222,14 @@ pub fn prompt_save_png_dialog(owner: HWND) -> Option<PathBuf> {
         *dst = src;
     }
 
-    let filter: Vec<u16> = "PNG 图片 (*.png)\0*.png\0所有文件 (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
-    let def_ext: Vec<u16> = "png\0".encode_utf16().collect();
+    let filter: Vec<u16> = format!(
+        "{} 图片 (*.{extension})\0*.{extension}\0\0",
+        extension.to_ascii_uppercase()
+    )
+    .encode_utf16()
+    .collect();
+    let def_ext = crate::dialog::wide(extension);
+    let title = crate::dialog::wide(&format!("保存{kind}"));
 
     let init_dir: Option<Vec<u16>> = std::env::var_os("USERPROFILE").map(|p| {
         let mut pb = PathBuf::from(p);
@@ -243,7 +256,7 @@ pub fn prompt_save_png_dialog(owner: HWND) -> Option<PathBuf> {
             .map(|v| PCWSTR(v.as_ptr()))
             .unwrap_or(PCWSTR::null()),
         lpstrDefExt: PCWSTR(def_ext.as_ptr()),
-        lpstrTitle: windows::core::w!("保存截图"),
+        lpstrTitle: PCWSTR(title.as_ptr()),
         Flags: OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT,
         ..Default::default()
     };
@@ -254,7 +267,8 @@ pub fn prompt_save_png_dialog(owner: HWND) -> Option<PathBuf> {
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(file_buf.len());
-            return Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..len])));
+            let path = PathBuf::from(String::from_utf16_lossy(&file_buf[..len]));
+            return Some(path);
         }
     }
     None

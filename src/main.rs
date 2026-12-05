@@ -9,12 +9,16 @@ mod dib;
 mod edit_bar;
 mod hotkey;
 mod overlay;
+mod recording;
+mod recording_ui;
 mod text_input;
 mod ui_draw;
 mod window_targets;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::process::{Child, Command};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::PCWSTR;
@@ -31,11 +35,12 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, MF_CHECKED, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON,
+    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP,
+    WNDCLASSW,
 };
 
 use crate::dialog::{record_hotkey, show_error, wide};
@@ -47,10 +52,13 @@ const CMD_CAPTURE_NOW: usize = 1001;
 const CMD_TOGGLE_PAUSE: usize = 1002;
 const CMD_EXIT: usize = 1003;
 const CMD_SET_HOTKEY: usize = 1004;
+const CMD_RECORD: usize = 1005;
+const CMD_RECORD_SETTINGS: usize = 1006;
+const WM_RECORD_AFTER_MENU: u32 = WM_APP + 5;
 
-static OVERLAY_OPEN: AtomicBool = AtomicBool::new(false);
 static SETTINGS_OPEN: AtomicBool = AtomicBool::new(false);
 thread_local! {
+    static WORKER: RefCell<Option<Child>> = const { RefCell::new(None) };
     static HOTKEY: RefCell<HotkeyState> = RefCell::new(HotkeyState::load());
 }
 
@@ -174,6 +182,13 @@ fn show_tray_menu(hwnd: HWND) {
             let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(status_w.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_CAPTURE_NOW, PCWSTR(cap_w.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_RECORD, windows::core::w!("录制动图…"));
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_RECORD_SETTINGS,
+                windows::core::w!("动图录制设置…"),
+            );
             let _ = AppendMenuW(menu, MF_STRING, CMD_SET_HOTKEY, PCWSTR(settings_w.as_ptr()));
             let checked = if paused { MF_CHECKED } else { MF_UNCHECKED };
             let _ = AppendMenuW(
@@ -202,19 +217,91 @@ fn show_tray_menu(hwnd: HWND) {
     }
 }
 
-fn trigger_snip() {
-    if SETTINGS_OPEN.load(Ordering::SeqCst) || OVERLAY_OPEN.swap(true, Ordering::SeqCst) {
+fn worker_busy() -> bool {
+    WORKER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(child) = slot.as_mut() {
+            match child.try_wait() {
+                Ok(Some(_)) => *slot = None,
+                Ok(None) | Err(_) => return true,
+            }
+        }
+        false
+    })
+}
+
+fn launch_worker(hwnd: HWND, recording: bool) {
+    if SETTINGS_OPEN.load(Ordering::SeqCst) || worker_busy() {
         return;
     }
-    match capture::capture_active_monitor() {
-        Ok(screen) => {
-            overlay::show_overlay(screen, || {
-                OVERLAY_OPEN.store(false, Ordering::SeqCst);
-            });
+    let arg = if recording {
+        "--record-worker"
+    } else {
+        "--capture-worker"
+    };
+    match std::env::current_exe().and_then(|exe| Command::new(exe).arg(arg).spawn()) {
+        Ok(child) => {
+            unsafe {
+                let _ = AllowSetForegroundWindow(child.id());
+            }
+            WORKER.with(|slot| *slot.borrow_mut() = Some(child));
         }
-        Err(_) => {
-            OVERLAY_OPEN.store(false, Ordering::SeqCst);
+        Err(error) => show_error(hwnd, &format!("无法启动截图进程：{error}")),
+    }
+}
+
+fn message_loop() {
+    unsafe {
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
+    }
+}
+
+fn run_worker(recording: bool) {
+    // Detect the optional encoder before showing the selection window.
+    let encoder = if recording {
+        match recording::find_ffmpeg() {
+            Ok(path) => Some(path),
+            Err(reason) => {
+                show_error(HWND::default(), &reason);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    if let Err(error) = capture::keep_runtime_for_worker() {
+        show_error(
+            HWND::default(),
+            &format!("无法初始化 Windows 采集：{error}"),
+        );
+        return;
+    }
+    let screen = match capture::capture_active_monitor() {
+        Ok(screen) => screen,
+        Err(error) => {
+            show_error(HWND::default(), &format!("无法取得屏幕画面：{error}"));
+            return;
+        }
+    };
+    if let Some(encoder) = encoder {
+        let result = Rc::new(Cell::new(None));
+        let callback = Rc::clone(&result);
+        overlay::select_recording_area(
+            screen,
+            move |rect| callback.set(Some(rect)),
+            || unsafe { PostQuitMessage(0) },
+        );
+        message_loop();
+        if let Some(area) = result.get() {
+            recording_ui::record(area, encoder, recording::Options::load());
+        }
+    } else {
+        overlay::show_overlay(screen, || unsafe { PostQuitMessage(0) });
+        message_loop();
     }
 }
 
@@ -227,12 +314,16 @@ unsafe extern "system" fn main_wnd_proc(
     match msg {
         WM_HOTKEY => {
             if HOTKEY.with(|state| state.borrow().active_id == Some(wparam.0 as i32)) {
-                trigger_snip();
+                launch_worker(hwnd, false);
             }
             LRESULT(0)
         }
         WM_CAPTURE_AFTER_MENU => {
-            trigger_snip();
+            launch_worker(hwnd, false);
+            LRESULT(0)
+        }
+        WM_RECORD_AFTER_MENU => {
+            launch_worker(hwnd, true);
             LRESULT(0)
         }
         WM_TRAY_ICON => {
@@ -240,7 +331,7 @@ unsafe extern "system" fn main_wnd_proc(
             if ev == WM_RBUTTONUP {
                 show_tray_menu(hwnd);
             } else if ev == WM_LBUTTONUP {
-                trigger_snip();
+                launch_worker(hwnd, false);
             }
             LRESULT(0)
         }
@@ -250,10 +341,17 @@ unsafe extern "system" fn main_wnd_proc(
                 CMD_CAPTURE_NOW => {
                     let _ = PostMessageW(hwnd, WM_CAPTURE_AFTER_MENU, WPARAM(0), LPARAM(0));
                 }
+                CMD_RECORD => {
+                    let _ = PostMessageW(hwnd, WM_RECORD_AFTER_MENU, WPARAM(0), LPARAM(0));
+                }
+                CMD_RECORD_SETTINGS => {
+                    if !worker_busy() && !SETTINGS_OPEN.swap(true, Ordering::SeqCst) {
+                        recording_ui::configure(hwnd);
+                        SETTINGS_OPEN.store(false, Ordering::SeqCst);
+                    }
+                }
                 CMD_SET_HOTKEY => {
-                    if !OVERLAY_OPEN.load(Ordering::SeqCst)
-                        && !SETTINGS_OPEN.swap(true, Ordering::SeqCst)
-                    {
+                    if !worker_busy() && !SETTINGS_OPEN.swap(true, Ordering::SeqCst) {
                         configure_hotkey(hwnd);
                         SETTINGS_OPEN.store(false, Ordering::SeqCst);
                     }
@@ -297,6 +395,10 @@ fn main() {
     }
 
     let args: Vec<String> = std::env::args().collect();
+    if let Some(mode @ ("--capture-worker" | "--record-worker")) = args.get(1).map(String::as_str) {
+        run_worker(mode == "--record-worker");
+        return;
+    }
     if args.len() >= 3 && args[1] == "--test-ui" {
         let out_path = PathBuf::from(&args[2]);
         match capture::capture_active_monitor() {
@@ -391,11 +493,5 @@ fn main() {
         show_error(hwnd, &format!("{reason}\n可以从托盘菜单重新设置快捷键。"));
     }
 
-    unsafe {
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
+    message_loop();
 }

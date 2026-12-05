@@ -178,11 +178,18 @@ unsafe extern "system" fn recorder_proc(
     }
 }
 
-fn dword(out: &mut Vec<u16>, value: u32) {
+pub(crate) fn dword(out: &mut Vec<u16>, value: u32) {
     out.extend([value as u16, (value >> 16) as u16]);
 }
 
-fn control(out: &mut Vec<u16>, style: u32, bounds: [u16; 4], id: u16, class: u16, text: &str) {
+pub(crate) fn control(
+    out: &mut Vec<u16>,
+    style: u32,
+    bounds: [u16; 4],
+    id: u16,
+    class: u16,
+    text: &str,
+) {
     if out.len() % 2 != 0 {
         out.push(0);
     }

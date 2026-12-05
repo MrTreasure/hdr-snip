@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 use half::f16;
 use windows::core::{Interface, Result, Type};
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, IDirect3D11CaptureFramePoolStatics2,
+    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    IDirect3D11CaptureFramePoolStatics2,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -17,12 +18,12 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
 };
-use windows::Win32::Foundation::{BOOL, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::{BOOL, E_INVALIDARG, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BOX,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
@@ -279,6 +280,14 @@ impl Drop for CaptureApartment {
     }
 }
 
+pub fn keep_runtime_for_worker() -> Result<()> {
+    // The last MTA can unload Windows Graphics Capture while its free-threaded
+    // callbacks are returning. Keep one initialization until the short-lived
+    // worker exits. The tray never calls this function.
+    std::mem::forget(CaptureApartment::enter()?);
+    Ok(())
+}
+
 fn create_frame_pool(
     device: &IDirect3DDevice,
     format: DirectXPixelFormat,
@@ -304,92 +313,183 @@ fn create_frame_pool(
     }
 }
 
-pub fn capture_active_monitor() -> Result<CapturedScreen> {
-    let t0 = Instant::now();
-    let (hmon, mon_rect, dev_name) = target_monitor_under_cursor();
-    let hdr_info = query_display_hdr_info(&dev_name);
+pub struct MonitorFrames {
+    session: GraphicsCaptureSession,
+    pool: Direct3D11CaptureFramePool,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    staging: Option<ID3D11Texture2D>,
+    region: RECT,
+    hdr: DisplayHdrInfo,
+    _apartment: CaptureApartment,
+}
 
-    let _apartment = CaptureApartment::enter()?;
-
-    let mut d3d_dev: Option<ID3D11Device> = None;
-    let mut d3d_ctx: Option<ID3D11DeviceContext> = None;
-    unsafe {
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            None,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut d3d_dev),
-            None,
-            Some(&mut d3d_ctx),
-        )?;
+impl MonitorFrames {
+    pub fn for_selection(selection: RECT) -> Result<Self> {
+        let center = POINT {
+            x: selection.left + (selection.right - selection.left) / 2,
+            y: selection.top + (selection.bottom - selection.top) / 2,
+        };
+        let monitor = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTOPRIMARY) };
+        let (bounds, device) = monitor_info_for_handle(monitor);
+        let region = RECT {
+            left: selection.left - bounds.left,
+            top: selection.top - bounds.top,
+            right: selection.right - bounds.left,
+            bottom: selection.bottom - bounds.top,
+        };
+        Self::open(monitor, query_display_hdr_info(&device), Some(region))
     }
-    let d3d_dev = d3d_dev.unwrap();
-    let d3d_ctx = d3d_ctx.unwrap();
-    let dxgi_dev: IDXGIDevice = d3d_dev.cast()?;
-    let winrt_dev: IDirect3DDevice =
-        unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_dev)?.cast()? };
 
-    let interop: IGraphicsCaptureItemInterop =
-        windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-    let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(hmon)? };
-    let size = item.Size()?;
+    fn open(hmon: HMONITOR, hdr_info: DisplayHdrInfo, chosen: Option<RECT>) -> Result<Self> {
+        let apartment = CaptureApartment::enter()?;
 
-    let pixel_format = if hdr_info.hdr_enabled {
-        DirectXPixelFormat::R16G16B16A16Float
-    } else {
-        DirectXPixelFormat::B8G8R8A8UIntNormalized
-    };
-
-    let pool = create_frame_pool(&winrt_dev, pixel_format, size)?;
-    let session = pool.CreateCaptureSession(&item)?;
-    let _ = session.SetIsBorderRequired(false);
-    let _ = session.SetIsCursorCaptureEnabled(false);
-    session.StartCapture()?;
-
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let frame = loop {
-        if let Ok(f) = pool.TryGetNextFrame() {
-            break f;
+        let mut d3d_dev: Option<ID3D11Device> = None;
+        let mut d3d_ctx: Option<ID3D11DeviceContext> = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d_dev),
+                None,
+                Some(&mut d3d_ctx),
+            )?;
         }
-        if Instant::now() >= deadline {
-            let _ = session.Close();
-            let _ = pool.Close();
-            return Err(windows::core::Error::from_win32());
+        let d3d_dev = d3d_dev.unwrap();
+        let d3d_ctx = d3d_ctx.unwrap();
+        let dxgi_dev: IDXGIDevice = d3d_dev.cast()?;
+        let winrt_dev: IDirect3DDevice =
+            unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_dev)?.cast()? };
+
+        let interop: IGraphicsCaptureItemInterop =
+            windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(hmon)? };
+        let size = item.Size()?;
+
+        let pixel_format = if hdr_info.hdr_enabled {
+            DirectXPixelFormat::R16G16B16A16Float
+        } else {
+            DirectXPixelFormat::B8G8R8A8UIntNormalized
+        };
+
+        let pool = create_frame_pool(&winrt_dev, pixel_format, size)?;
+        let region = chosen.unwrap_or(RECT {
+            left: 0,
+            top: 0,
+            right: size.Width,
+            bottom: size.Height,
+        });
+        if region.left < 0
+            || region.top < 0
+            || region.right > size.Width
+            || region.bottom > size.Height
+            || region.right <= region.left
+            || region.bottom <= region.top
+        {
+            return Err(E_INVALIDARG.into());
         }
-        std::thread::sleep(Duration::from_millis(5));
-    };
+        let session = pool.CreateCaptureSession(&item)?;
+        let _ = session.SetIsBorderRequired(false);
+        let _ = session.SetIsCursorCaptureEnabled(false);
+        session.StartCapture()?;
 
-    let surface = frame.Surface()?;
-    let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
-    let tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
+        Ok(Self {
+            session,
+            pool,
+            device: d3d_dev,
+            context: d3d_ctx,
+            staging: None,
+            region,
+            hdr: hdr_info,
+            _apartment: apartment,
+        })
+    }
 
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    unsafe { tex.GetDesc(&mut desc) };
+    pub fn dimensions(&self) -> (u32, u32) {
+        (
+            (self.region.right - self.region.left) as u32,
+            (self.region.bottom - self.region.top) as u32,
+        )
+    }
 
-    let mut staging_desc = desc;
-    staging_desc.Usage = D3D11_USAGE_STAGING;
-    staging_desc.BindFlags = 0;
-    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-    staging_desc.MiscFlags = 0;
+    pub fn read(&mut self, bgra: &mut [u8]) -> Result<bool> {
+        let Ok(frame) = self.pool.TryGetNextFrame() else {
+            return Ok(false);
+        };
+        let result = (|| {
+            let size = frame.ContentSize()?;
+            if self.region.right > size.Width || self.region.bottom > size.Height {
+                return Err(E_INVALIDARG.into());
+            }
+            let surface = frame.Surface()?;
+            let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+            let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
+            let (width, height) = self.dimensions();
+            if bgra.len() != width as usize * height as usize * 4 {
+                return Err(E_INVALIDARG.into());
+            }
+            if self.staging.is_none() {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe {
+                    texture.GetDesc(&mut desc);
+                }
+                desc.Width = width;
+                desc.Height = height;
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.BindFlags = 0;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                desc.MiscFlags = 0;
+                unsafe {
+                    self.device
+                        .CreateTexture2D(&desc, None, Some(&mut self.staging))?;
+                }
+            }
+            let staging = self.staging.as_ref().expect("DXGI staging texture");
+            let bounds = D3D11_BOX {
+                left: self.region.left as u32,
+                top: self.region.top as u32,
+                front: 0,
+                right: self.region.right as u32,
+                bottom: self.region.bottom as u32,
+                back: 1,
+            };
+            unsafe {
+                self.context
+                    .CopySubresourceRegion(staging, 0, 0, 0, 0, &texture, 0, Some(&bounds));
+            }
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                self.context
+                    .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                write_sdr_frame(&self.hdr, mapped, width as usize, height as usize, bgra);
+                self.context.Unmap(staging, 0);
+            }
+            Ok(true)
+        })();
+        let _ = frame.Close();
+        result
+    }
+}
 
-    let mut staging: Option<ID3D11Texture2D> = None;
-    unsafe { d3d_dev.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
-    let staging = staging.unwrap();
+impl Drop for MonitorFrames {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
 
-    unsafe { d3d_ctx.CopyResource(&staging, &tex) };
-
-    let mut bitmap = Dib::new(desc.Width, desc.Height)?;
-    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    unsafe { d3d_ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
-
-    let w = desc.Width as usize;
-    let h = desc.Height as usize;
+unsafe fn write_sdr_frame(
+    hdr_info: &DisplayHdrInfo,
+    mapped: D3D11_MAPPED_SUBRESOURCE,
+    w: usize,
+    h: usize,
+    bgra: &mut [u8],
+) {
     let pitch = mapped.RowPitch as usize;
-    let bgra = bitmap.pixels_mut();
-
     if hdr_info.hdr_enabled {
         let lut = linear_to_srgb_lut();
         let inv_mult = 1.0f32 / hdr_info.sdr_white_mult.max(0.5);
@@ -431,17 +531,30 @@ pub fn capture_active_monitor() -> Result<CapturedScreen> {
             }
         }
     }
+}
 
-    unsafe { d3d_ctx.Unmap(&staging, 0) };
-    let _ = frame.Close();
-    let _ = session.Close();
-    let _ = pool.Close();
-
+pub fn capture_active_monitor() -> Result<CapturedScreen> {
+    let t0 = Instant::now();
+    let (monitor, monitor_rect, device) = target_monitor_under_cursor();
+    let hdr_info = query_display_hdr_info(&device);
+    let mut stream = MonitorFrames::open(monitor, hdr_info.clone(), None)?;
+    let (width, height) = stream.dimensions();
+    let mut bgra = Dib::new(width, height)?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !stream.read(bgra.pixels_mut())? {
+        if Instant::now() >= deadline {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::ERROR_TIMEOUT.to_hresult(),
+                "等待画面超时",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     Ok(CapturedScreen {
-        width: desc.Width,
-        height: desc.Height,
-        monitor_rect: mon_rect,
-        bgra: bitmap,
+        width,
+        height,
+        monitor_rect,
+        bgra,
         hdr_info,
         capture_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
@@ -451,6 +564,7 @@ pub fn capture_active_monitor() -> Result<CapturedScreen> {
 #[test]
 #[ignore = "requires interactive Windows Graphics Capture"]
 fn capture_again_after_releasing_the_first_frame() {
+    keep_runtime_for_worker().unwrap();
     for index in 1..=6 {
         eprintln!("Starting capture {index}");
         let screen = capture_active_monitor().expect("capture failed");

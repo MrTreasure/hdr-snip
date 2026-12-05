@@ -131,6 +131,7 @@ struct OverlayState {
     window_targets: Vec<RECT>,
     window_hint: Option<RECT>,
     on_close_cb: Option<Box<dyn FnOnce()>>,
+    record_selection: Option<Box<dyn FnOnce(RECT)>>,
 }
 
 impl OverlayState {
@@ -219,7 +220,9 @@ impl OverlayState {
         let sh = self.screen.height as i32;
 
         let tmp_dc = unsafe { CreateCompatibleDC(HDC::default()) };
-        let w_copy = measure_text_w(tmp_dc, self.font_ui_bold, "完成");
+        let recording = self.record_selection.is_some();
+        let primary_label = if recording { "开始录制" } else { "完成" };
+        let w_copy = measure_text_w(tmp_dc, self.font_ui_bold, primary_label);
         let w_save = measure_text_w(tmp_dc, self.font_ui_med, "保存");
         let w_full = measure_text_w(tmp_dc, self.font_ui_med, "全屏");
         let w_kbd_s = measure_text_w(tmp_dc, self.font_keycap, "S");
@@ -257,7 +260,7 @@ impl OverlayState {
         let specs = [
             Spec {
                 kind: ToolbarBtn::Copy,
-                label: "完成",
+                label: primary_label,
                 keycap: "C",
                 label_w: w_copy,
                 kbd_w: cw_c + kbd_gap + arrow_w,
@@ -305,6 +308,10 @@ impl OverlayState {
             },
         ];
 
+        let specs: Vec<_> = specs
+            .into_iter()
+            .filter(|sp| !recording || sp.kind != ToolbarBtn::Save)
+            .collect();
         let btn_widths: Vec<i32> = specs
             .iter()
             .map(|sp| {
@@ -321,16 +328,19 @@ impl OverlayState {
             })
             .collect();
 
-        let inner_w =
-            btn_widths[0] + gap + btn_widths[1] + gap + btn_widths[2] + div_slot + btn_widths[3];
+        let inner_w = btn_widths.iter().sum::<i32>() + gap * (specs.len() as i32 - 2) + div_slot;
         let total_w = inner_w + pad_outer * 2;
         let bar_h = btn_h + pad_outer * 2;
         let margin = self.px(10.0);
 
         let mut bar_x = (r.right - total_w).max(r.left);
         bar_x = bar_x.clamp(margin, (sw - total_w - margin).max(margin));
-        let edit_height = EditBar::height(self.scale);
-        let edit_gap = self.px(4.0);
+        let edit_height = if recording {
+            0
+        } else {
+            EditBar::height(self.scale)
+        };
+        let edit_gap = if recording { 0 } else { self.px(4.0) };
         let stack = bar_h + edit_gap + edit_height;
         let edit_y = if r.bottom + margin + stack <= sh - margin {
             r.bottom + margin
@@ -339,8 +349,10 @@ impl OverlayState {
         } else {
             (r.bottom.min(sh - margin) - stack).max(margin)
         };
-        self.edit_bar
-            .layout(sw, bar_x + total_w, edit_y, self.scale);
+        if !recording {
+            self.edit_bar
+                .layout(sw, bar_x + total_w, edit_y, self.scale);
+        }
         let bar_y = edit_y + edit_height + edit_gap;
 
         self.bar_rect = RECT {
@@ -402,7 +414,7 @@ impl OverlayState {
                 sub_keycap_rect,
             });
 
-            if idx == 2 {
+            if sp.kind == ToolbarBtn::Full {
                 self.divider_x = cx + bw + div_slot / 2;
                 cx += bw + div_slot;
             } else {
@@ -1310,6 +1322,7 @@ fn build_overlay_state(screen: CapturedScreen) -> windows::core::Result<OverlayS
         window_targets: Vec::new(),
         window_hint: None,
         on_close_cb: None,
+        record_selection: None,
     })
 }
 
@@ -1379,6 +1392,22 @@ fn ensure_overlay_class(hinst: HINSTANCE) {
 }
 
 pub fn show_overlay(screen: CapturedScreen, on_close: impl FnOnce() + 'static) {
+    open_overlay(screen, Box::new(on_close), None);
+}
+
+pub fn select_recording_area(
+    screen: CapturedScreen,
+    on_select: impl FnOnce(RECT) + 'static,
+    on_close: impl FnOnce() + 'static,
+) {
+    open_overlay(screen, Box::new(on_close), Some(Box::new(on_select)));
+}
+
+fn open_overlay(
+    screen: CapturedScreen,
+    on_close: Box<dyn FnOnce()>,
+    record_selection: Option<Box<dyn FnOnce(RECT)>>,
+) {
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap_or_default().into() };
     ensure_overlay_class(hinst);
 
@@ -1391,7 +1420,8 @@ pub fn show_overlay(screen: CapturedScreen, on_close: impl FnOnce() + 'static) {
             return;
         }
     };
-    state.on_close_cb = Some(Box::new(on_close));
+    state.on_close_cb = Some(on_close);
+    state.record_selection = record_selection;
     state.window_targets = crate::window_targets::snapshot(mon);
     let mut cursor = POINT::default();
     unsafe {
@@ -1525,6 +1555,23 @@ fn finish_text(hwnd: HWND, commit: bool) {
 fn execute_action(hwnd: HWND, action: ToolbarBtn) {
     match action {
         ToolbarBtn::Copy => {
+            let recording = get_state(hwnd).filter(|st| st.sel_valid()).and_then(|st| {
+                let callback = st.record_selection.take()?;
+                let mut selection = st.normalized_sel();
+                let monitor = st.screen.monitor_rect;
+                selection.left += monitor.left;
+                selection.right += monitor.left;
+                selection.top += monitor.top;
+                selection.bottom += monitor.top;
+                Some((callback, selection))
+            });
+            if let Some((record, selection)) = recording {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                record(selection);
+                return;
+            }
             let Some(bitmap) = get_state(hwnd)
                 .filter(|st| st.sel_valid())
                 .map(|st| st.clipboard_bitmap())
@@ -1543,6 +1590,9 @@ fn execute_action(hwnd: HWND, action: ToolbarBtn) {
             }
         }
         ToolbarBtn::Save => {
+            if get_state(hwnd).is_some_and(|st| st.record_selection.is_some()) {
+                return;
+            }
             let Some(crop) = get_state(hwnd)
                 .filter(|st| st.sel_valid())
                 .map(|st| st.export_crop())
@@ -2113,7 +2163,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                     execute_action(hwnd, ToolbarBtn::Save);
                 } else if vk == VK_F.0 {
                     execute_action(hwnd, ToolbarBtn::Full);
-                } else if st.sel_valid() {
+                } else if st.sel_valid() && st.record_selection.is_none() {
                     let action = if ctrl && (vk == VK_Y.0 || (vk == VK_Z.0 && shift)) {
                         Some(Action::Redo)
                     } else if ctrl && vk == VK_Z.0 {
